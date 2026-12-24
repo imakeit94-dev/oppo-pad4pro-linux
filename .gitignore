@@ -1,0 +1,27 @@
+# Build outputs & local artifacts
+/build/
+/out/
+*.o
+*.ko
+*.mod
+*.mod.c
+*.order
+*.symvers
+*.cmd
+*.dtb
+*.img
+*.ext4
+*.zst
+*.tar.gz
+*.apk
+*.jks
+*.keystore
+*.key
+*.pem
+
+# Never commit device dumps, proprietary firmware, or OS metadata
+/firmware/
+/private/
+.DS_Store
+__pycache__/
+*.pyc

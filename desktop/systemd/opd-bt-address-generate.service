@@ -1,0 +1,14 @@
+[Unit]
+Description=Derive OPD2409 Bluetooth controller address
+ConditionPathExists=!/var/lib/opd2409/bt-address
+Before=opd-bt-address.service bluetooth.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=30
+ExecStart=/usr/sbin/opd-bt-address --generate
+
+[Install]
+WantedBy=bluetooth.service

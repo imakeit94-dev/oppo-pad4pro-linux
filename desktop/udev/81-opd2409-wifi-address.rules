@@ -1,0 +1,6 @@
+ACTION!="add", GOTO="opd2409_wifi_address_end"
+SUBSYSTEM!="net", GOTO="opd2409_wifi_address_end"
+ENV{DEVTYPE}!="wlan", GOTO="opd2409_wifi_address_end"
+ENV{ID_NET_DRIVER}!="ath12k*", GOTO="opd2409_wifi_address_end"
+RUN+="/usr/sbin/opd-wifi-address --apply $env{INTERFACE}"
+LABEL="opd2409_wifi_address_end"

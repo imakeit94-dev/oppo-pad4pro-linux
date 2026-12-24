@@ -1,0 +1,160 @@
+--- a/drivers/firmware/psci/psci.c
++++ b/drivers/firmware/psci/psci.c
+@@ -12,12 +12,14 @@
+ #include <linux/debugfs.h>
+ #include <linux/errno.h>
+ #include <linux/linkage.h>
++#include <linux/memblock.h>
+ #include <linux/of.h>
+ #include <linux/pm.h>
+ #include <linux/printk.h>
+ #include <linux/psci.h>
+ #include <linux/reboot.h>
+ #include <linux/slab.h>
++#include <linux/spinlock.h>
+ #include <linux/suspend.h>
+ 
+ #include <uapi/linux/psci.h>
+@@ -173,12 +175,114 @@
+ 	return psci_to_linux_errno(err);
+ }
+ 
++#ifdef CONFIG_ARM64
++#define OPD_PSCI_BOUNCE_SLOTS 64U
++static phys_addr_t opd_psci_bounce_pa;
++static void *opd_psci_bounce_va;
++static unsigned long opd_psci_bounce_targets[OPD_PSCI_BOUNCE_SLOTS];
++static unsigned int opd_psci_bounce_used;
++static unsigned long opd_psci_resume_target;
++static unsigned long opd_psci_resume_stub;
++static DEFINE_RAW_SPINLOCK(opd_psci_bounce_lock);
++
++/*
++ * Qualcomm SM8750 PSCI firmware rejects CPU_ON / CPU_SUSPEND / SYSTEM_SUSPEND
++ * entry_point >= 4 GiB with PSCI_RET_INVALID_PARAMS (-2 -> -EINVAL). When kexec
++ * loads the kernel above 4 GiB, bounce through a 16-byte bare-metal EL1 MMU=OFF
++ * stub in a reserved < 4 GiB page.
++ */
++static unsigned long opd_psci_bounce_entry(unsigned long entry_point)
++{
++	unsigned long flags;
++	unsigned int i, used, slot;
++	u32 *code;
++	unsigned long stub_pa;
++
++	if (!entry_point || entry_point < 0x100000000UL || !opd_psci_bounce_va)
++		return entry_point;
++
++	used = smp_load_acquire(&opd_psci_bounce_used);
++	for (i = 0; i < used; i++) {
++		if (READ_ONCE(opd_psci_bounce_targets[i]) == entry_point)
++			return (unsigned long)(opd_psci_bounce_pa + i * 64ULL);
++	}
++
++	raw_spin_lock_irqsave(&opd_psci_bounce_lock, flags);
++	for (i = 0; i < opd_psci_bounce_used; i++) {
++		if (opd_psci_bounce_targets[i] == entry_point) {
++			stub_pa = (unsigned long)(opd_psci_bounce_pa + i * 64ULL);
++			raw_spin_unlock_irqrestore(&opd_psci_bounce_lock, flags);
++			return stub_pa;
++		}
++	}
++	if (opd_psci_bounce_used >= OPD_PSCI_BOUNCE_SLOTS) {
++		raw_spin_unlock_irqrestore(&opd_psci_bounce_lock, flags);
++		return entry_point;
++	}
++	slot = opd_psci_bounce_used;
++	code = (u32 *)((u8 *)opd_psci_bounce_va + slot * 64U);
++	code[0] = 0x58000050U; /* ldr x16, .+8 */
++	code[1] = 0xd61f0200U; /* br  x16      */
++	*(u64 *)&code[2] = (u64)entry_point;
++	asm volatile(
++		"dc civac, %0\n"
++		"dsb sy\n"
++		"ic ialluis\n"
++		"dsb sy\n"
++		"isb\n"
++		: : "r"(code) : "memory"
++	);
++	WRITE_ONCE(opd_psci_bounce_targets[slot], entry_point);
++	smp_store_release(&opd_psci_bounce_used, slot + 1);
++	stub_pa = (unsigned long)(opd_psci_bounce_pa + slot * 64ULL);
++	raw_spin_unlock_irqrestore(&opd_psci_bounce_lock, flags);
++	pr_info("low4g PSCI bounce slot %u: 0x%lx -> 0x%lx\n",
++		slot, stub_pa, entry_point);
++	return stub_pa;
++}
++
++static __always_inline unsigned long
++opd_psci_bounce_noinstr(unsigned long entry_point)
++{
++	if (entry_point && entry_point == opd_psci_resume_target &&
++	    opd_psci_resume_stub)
++		return opd_psci_resume_stub;
++	return entry_point;
++}
++
++static void __init opd_psci_init_low4g_bounce(void)
++{
++	phys_addr_t pa, pa_resume;
++
++	pa = memblock_phys_alloc_range(PAGE_SIZE, PAGE_SIZE, 0, 0x100000000ULL);
++	if (!pa) {
++		pr_warn("low4g PSCI bounce page unavailable in memblock\n");
++		return;
++	}
++	opd_psci_bounce_pa = pa;
++	opd_psci_bounce_va = phys_to_virt(pa);
++	memset(opd_psci_bounce_va, 0, PAGE_SIZE);
++	pr_info("low4g PSCI bounce page reserved at 0x%llx\n",
++		(unsigned long long)pa);
++
++	pa_resume = __pa_symbol(cpu_resume);
++	if (pa_resume >= 0x100000000ULL) {
++		opd_psci_resume_target = (unsigned long)pa_resume;
++		opd_psci_resume_stub = opd_psci_bounce_entry((unsigned long)pa_resume);
++	}
++}
++#else
++static inline void opd_psci_init_low4g_bounce(void) {}
++static inline unsigned long opd_psci_bounce_entry(unsigned long ep) { return ep; }
++static __always_inline unsigned long opd_psci_bounce_noinstr(unsigned long ep) { return ep; }
++#endif
++
+ static __always_inline int
+ __psci_cpu_suspend(u32 fn, u32 state, unsigned long entry_point)
+ {
+ 	int err;
+ 
+-	err = invoke_psci_fn(fn, state, entry_point, 0);
++	err = invoke_psci_fn(fn, state, opd_psci_bounce_noinstr(entry_point), 0);
+ 	return psci_to_linux_errno(err);
+ }
+ 
+@@ -218,7 +322,7 @@
+ {
+ 	int err;
+ 
+-	err = invoke_psci_fn(fn, cpuid, entry_point, 0);
++	err = invoke_psci_fn(fn, cpuid, opd_psci_bounce_entry(entry_point), 0);
+ 	return psci_to_linux_errno(err);
+ }
+ 
+@@ -533,7 +637,7 @@
+ 	phys_addr_t pa_cpu_resume = __pa_symbol(cpu_resume);
+ 
+ 	err = invoke_psci_fn(PSCI_FN_NATIVE(1_0, SYSTEM_SUSPEND),
+-			      pa_cpu_resume, 0, 0);
++			      opd_psci_bounce_noinstr(pa_cpu_resume), 0, 0);
+ 	return psci_to_linux_errno(err);
+ }
+ 
+@@ -821,6 +925,8 @@
+ 
+ 	init_fn = (psci_initcall_t)matched_np->data;
+ 	ret = init_fn(np);
++	if (!ret)
++		opd_psci_init_low4g_bounce();
+ 
+ 	of_node_put(np);
+ 	return ret;

@@ -1,0 +1,24 @@
+Local OPD2409 P08 experiment on e87020348141086978e542fcd9661fbf4359e82a.
+Reject unrepresentable resistance at 0xfffc..0xfffe before narrowing.
+No claim about physical code reachability or sensor accuracy.
+
+--- a/drivers/iio/adc/qcom-vadc-common.c
++++ b/drivers/iio/adc/qcom-vadc-common.c
+@@ -5,6 +5,7 @@
+ #include <linux/fixp-arith.h>
+ #include <linux/iio/adc/qcom-vadc-common.h>
+ #include <linux/math64.h>
++#include <linux/limits.h>
+ #include <linux/log2.h>
+ #include <linux/err.h>
+ #include <linux/module.h>
+@@ -574,6 +575,9 @@
+ 	/* (ADC code * R_PULLUP (100Kohm)) / (full_scale_code - ADC code)*/
+ 	resistance *= R_PU_100K;
+ 	resistance = div64_s64(resistance, RATIO_MAX_ADC5_GEN4 - adc_code);
++	/* The interpolation helper takes a signed 32-bit input. */
++	if (resistance > S32_MAX)
++		return -ERANGE;
+ 
+ 	ret = qcom_vadc_map_voltage_temp(adcmap7_100k,
+ 					 ARRAY_SIZE(adcmap7_100k),

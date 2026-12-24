@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * D1 USB-Host DTB variant for OPD2409 (USB-C hubs, drives, keyboards, USB-C DAC/audio).
+ */
+#include "sm8750-oppo-opd2409-d1.dts"
+
+&usb {
+	dr_mode = "host";
+};

@@ -1,0 +1,25 @@
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -278,6 +278,22 @@
+ 		qcom_pas_shutdown(pas->lite_pas_id);
+ 	if (pas->lite_dtb_pas_id)
+ 		qcom_pas_shutdown(pas->lite_dtb_pas_id);
++
++	/*
++	 * Under kexec from Android, ADSP/DTB PAS may already be running and
++	 * XPU-locking its carveout regions. Shut down both PAS IDs and bust any
++	 * stale SMEM hwspinlock before qcom_mdt_pas_load() writes to carveout RAM.
++	 */
++	if (pas->pas_id) {
++		int sret = qcom_pas_shutdown(pas->pas_id);
++		int dret = pas->dtb_pas_id ? qcom_pas_shutdown(pas->dtb_pas_id) : 0;
++
++		dev_info(pas->dev,
++			 "kexec pre-load PAS shutdown: pas_id=%u ret=%d dtb_pas_id=%u dtb_ret=%d\n",
++			 pas->pas_id, sret, pas->dtb_pas_id, dret);
++		if (pas->smem_host_id)
++			qcom_smem_bust_hwspin_lock_by_host(pas->smem_host_id);
++	}
+ 
+ 	if (pas->dtb_pas_id) {
+ 		ret = request_firmware(&pas->dtb_firmware, pas->dtb_firmware_name, pas->dev);

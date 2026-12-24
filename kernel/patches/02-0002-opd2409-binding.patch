@@ -1,0 +1,11 @@
+diff --git a/Documentation/devicetree/bindings/arm/qcom.yaml b/Documentation/devicetree/bindings/arm/qcom.yaml
+--- a/Documentation/devicetree/bindings/arm/qcom.yaml
++++ b/Documentation/devicetree/bindings/arm/qcom.yaml
+@@ -1221,6 +1221,7 @@
+       - items:
+           - enum:
+               - oneplus,erhai
++              - oppo,opd2409
+               - qcom,sm8750-mtp
+               - qcom,sm8750-qrd
+               - xiaomi,piano

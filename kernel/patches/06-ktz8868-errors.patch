@@ -1,0 +1,189 @@
+Subject: [LOCAL EXPERIMENT] backlight: ktz8868: surface bias and LED transfer errors
+
+Retain the existing per-LED success sequence. Do not register either
+bias regulator on a partial setup or update the GPIO state on failure.
+On failed dimming, attempt the existing shutdown sequence. Repeat a
+failed shutdown before raising this string. The original error takes
+precedence. This cannot ensure that a failed bus actually turned off,
+nor does it synchronize the two asynchronous LED class work items.
+
+OPD2409 link and mock tests only. No hardware validation or submission.
+
+diff --git a/drivers/video/backlight/ktz8866.c b/drivers/video/backlight/ktz8866.c
+--- a/drivers/video/backlight/ktz8866.c
++++ b/drivers/video/backlight/ktz8866.c
+@@ -83,6 +83,7 @@
+ 	struct i2c_client *client;
+ 	struct regmap *regmap;
+ 	bool led_on;
++	bool bl_uncertain;
+ 	struct gpio_desc *enable_gpio;
+ 	struct backlight_device *backlight;
+ 	/* Second chip driving the other LED strings of the same panel */
+@@ -126,45 +127,89 @@
+ 	return regmap_update_bits(ktz->regmap, reg, mask, val);
+ }
+ 
+-static void ktz8868_write_brightness(struct ktz8866 *ktz, unsigned int brightness)
+-{
+-	ktz8866_write(ktz, BL_BRT_LSB, brightness & 0x7);
+-	ktz8866_write(ktz, BL_BRT_MSB, (brightness >> 3) & 0xFF);
++/* Finish the shutdown sequence even if an earlier I2C transfer failed.
++ * Only mark the LED off if every requested register was acknowledged.
++ */
++static int ktz8868_dark(struct ktz8866 *ktz)
++{
++	int ret, err = 0;
++
++	if (ktz->led_on || ktz->bl_uncertain) {
++		err = ktz8866_write(ktz, KTZ8868_BL_CTRL, 0);
++		msleep(9);
++	}
++	ret = ktz8866_write(ktz, BL_BRT_LSB, 0);
++	if (!err)
++		err = ret;
++	ret = ktz8866_write(ktz, BL_BRT_MSB, 0);
++	if (!err)
++		err = ret;
++	if (ktz->led_on || ktz->bl_uncertain) {
++		ret = ktz8866_write(ktz, BL_EN, 0);
++		if (!err)
++			err = ret;
++	}
++	ktz->bl_uncertain = !!err;
++	if (!err)
++		ktz->led_on = false;
++	return err;
+ }
+ 
+ static int ktz8868_update_brightness(struct ktz8866 *ktz,
+ 				     unsigned int brightness)
+ {
+-	if (brightness == 0) {
+-		if (ktz->led_on) {
+-			ktz8866_write(ktz, KTZ8868_BL_CTRL, 0);
+-			msleep(9);
+-		}
+-		ktz8868_write_brightness(ktz, 0);
+-		if (ktz->led_on) {
+-			ktz8866_write(ktz, BL_EN, 0);
+-			ktz->led_on = false;
+-		}
+-		return 0;
++	int ret;
++
++	if (brightness > MAX_BRIGHTNESS)
++		return -EINVAL;
++	if (!brightness)
++		return ktz8868_dark(ktz);
++
++	if (ktz->bl_uncertain) {
++		ret = ktz8868_dark(ktz);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	if (!ktz->led_on) {
+-		ktz8866_write(ktz, BL_CFG1, KTZ8868_BL_CFG1_VAL);
+-		ktz8866_write(ktz, BL_CFG2, KTZ8868_BL_CFG2_VAL);
+-		ktz8866_write(ktz, BL_OPTION2, KTZ8868_BL_OPTION2_VAL);
+-		ktz8866_write(ktz, PWM_RAMP_TIME, KTZ8868_PWM_RAMP_TIME_VAL);
+-		ktz8866_write(ktz, BL_EN, ktz->bl_en);
+-	}
+-
+-	ktz8868_write_brightness(ktz, brightness);
++		ret = ktz8866_write(ktz, BL_CFG1, KTZ8868_BL_CFG1_VAL);
++		if (ret)
++			goto failed;
++		ret = ktz8866_write(ktz, BL_CFG2, KTZ8868_BL_CFG2_VAL);
++		if (ret)
++			goto failed;
++		ret = ktz8866_write(ktz, BL_OPTION2, KTZ8868_BL_OPTION2_VAL);
++		if (ret)
++			goto failed;
++		ret = ktz8866_write(ktz, PWM_RAMP_TIME, KTZ8868_PWM_RAMP_TIME_VAL);
++		if (ret)
++			goto failed;
++		ret = ktz8866_write(ktz, BL_EN, ktz->bl_en);
++		if (ret)
++			goto failed;
++	}
++
++	ret = ktz8866_write(ktz, BL_BRT_LSB, brightness & 0x7);
++	if (ret)
++		goto failed;
++	ret = ktz8866_write(ktz, BL_BRT_MSB, (brightness >> 3) & 0xFF);
++	if (ret)
++		goto failed;
+ 
+ 	if (!ktz->led_on) {
+ 		msleep(15);
+-		ktz8866_write(ktz, KTZ8868_BL_CTRL, 1);
++		ret = ktz8866_write(ktz, KTZ8868_BL_CTRL, 1);
++		if (ret)
++			goto failed;
+ 		ktz->led_on = true;
+ 	}
+-
+-	return 0;
++	return 0;
++
++failed:
++	/* A lost acknowledgement leaves the actual output unknown. */
++	ktz->bl_uncertain = true;
++	ktz8868_dark(ktz);
++	return ret;
+ }
+ 
+ static int ktz8866_set_brightness(struct ktz8866 *ktz, unsigned int brightness)
+@@ -441,10 +486,18 @@
+ 
+ 	if (device_property_read_bool(&ktz->client->dev,
+ 				      "kinetic,enable-lcd-bias")) {
+-		ktz8866_write(ktz, LCD_BOOST_CFG, KTZ8868_LCD_BOOST_CFG_VAL);
+-		ktz8866_write(ktz, OUTP_CFG, KTZ8868_OUTP_CFG_VAL);
+-		ktz8866_write(ktz, OUTN_CFG, KTZ8868_OUTN_CFG_VAL);
+-		ktz8866_write(ktz, LCD_BIAS_CFG1, KTZ8868_LCD_BIAS_CFG1_VAL);
++		ret = ktz8866_write(ktz, LCD_BOOST_CFG, KTZ8868_LCD_BOOST_CFG_VAL);
++		if (ret)
++			return ret;
++		ret = ktz8866_write(ktz, OUTP_CFG, KTZ8868_OUTP_CFG_VAL);
++		if (ret)
++			return ret;
++		ret = ktz8866_write(ktz, OUTN_CFG, KTZ8868_OUTN_CFG_VAL);
++		if (ret)
++			return ret;
++		ret = ktz8866_write(ktz, LCD_BIAS_CFG1, KTZ8868_LCD_BIAS_CFG1_VAL);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	return 0;
+@@ -454,8 +507,11 @@
+ {
+ 	struct ktz8866 *ktz = rdev_get_drvdata(rdev);
+ 	int id = rdev_get_id(rdev);
+-
+-	gpiod_set_value_cansleep(ktz->bias_gpio[id], 1);
++	int ret;
++
++	ret = gpiod_set_value_cansleep(ktz->bias_gpio[id], 1);
++	if (ret)
++		return ret;
+ 	ktz->bias_on[id] = true;
+ 
+ 	return 0;
+@@ -465,8 +521,11 @@
+ {
+ 	struct ktz8866 *ktz = rdev_get_drvdata(rdev);
+ 	int id = rdev_get_id(rdev);
+-
+-	gpiod_set_value_cansleep(ktz->bias_gpio[id], 0);
++	int ret;
++
++	ret = gpiod_set_value_cansleep(ktz->bias_gpio[id], 0);
++	if (ret)
++		return ret;
+ 	ktz->bias_on[id] = false;
+ 
+ 	return 0;

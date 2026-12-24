@@ -1,0 +1,88 @@
+Subject: [LOCAL PATCH] phy: qcom: m31-eusb2: model an optional external REFGEN supply
+
+The OPD2409 vendor PHY consumes PMIC F LDO1 in addition to the digital
+and PLL supplies. A small RAM-only kernel cannot rely on another PHY
+holding this rail. Request it only where the board explicitly supplies
+the phandle. Enable it first and release it last, including error paths.
+Retain the existing rail constraints, with no voltage or load override.
+No behavior change for trees without this optional supply.
+
+Experimental on OPD2409. Not submitted or tested on physical hardware.
+
+diff --git a/Documentation/devicetree/bindings/phy/qcom,m31-eusb2-phy.yaml b/Documentation/devicetree/bindings/phy/qcom,m31-eusb2-phy.yaml
+--- a/Documentation/devicetree/bindings/phy/qcom,m31-eusb2-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/qcom,m31-eusb2-phy.yaml
+@@ -51,6 +51,10 @@
+     description:
+       Phandle to 0.88V regulator supply to PHY digital circuit.
+ 
++  vdd-refgen-supply:
++    description:
++      Optional supply for an external reference generator used by the PHY.
++
+   vdda12-supply:
+     description:
+       Phandle to 1.2V regulator supply to PHY refclk pll block.
+diff --git a/drivers/phy/qualcomm/phy-qcom-m31-eusb2.c b/drivers/phy/qualcomm/phy-qcom-m31-eusb2.c
+--- a/drivers/phy/qualcomm/phy-qcom-m31-eusb2.c
++++ b/drivers/phy/qualcomm/phy-qcom-m31-eusb2.c
+@@ -119,6 +119,7 @@
+ 	enum phy_mode			 mode;
+ 
+ 	struct regulator_bulk_data	 *vregs;
++	struct regulator		 *refgen;
+ 	struct clk			 *clk;
+ 	struct reset_control		 *reset;
+ 
+@@ -184,10 +185,17 @@
+ 	const struct m31_eusb2_priv_data *data = phy->data;
+ 	int ret;
+ 
++	/* REFGEN must be voted on before the digital and PLL supplies. */
++	if (phy->refgen) {
++		ret = regulator_enable(phy->refgen);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = regulator_bulk_enable(M31_EUSB_NUM_VREGS, phy->vregs);
+ 	if (ret) {
+ 		dev_err(&uphy->dev, "failed to enable regulator, %d\n", ret);
+-		return ret;
++		goto disable_refgen;
+ 	}
+ 
+ 	ret = phy_init(phy->repeater);
+@@ -220,6 +228,9 @@
+ 	phy_exit(phy->repeater);
+ disable_vreg:
+ 	regulator_bulk_disable(M31_EUSB_NUM_VREGS, phy->vregs);
++disable_refgen:
++	if (phy->refgen)
++		regulator_disable(phy->refgen);
+ 
+ 	return ret;
+ }
+@@ -231,6 +242,8 @@
+ 	clk_disable_unprepare(phy->clk);
+ 	regulator_bulk_disable(M31_EUSB_NUM_VREGS, phy->vregs);
+ 	phy_exit(phy->repeater);
++	if (phy->refgen)
++		return regulator_disable(phy->refgen);
+ 
+ 	return 0;
+ }
+@@ -282,6 +295,13 @@
+ 	if (ret)
+ 		return dev_err_probe(dev, ret,
+ 				"failed to get regulator supplies\n");
++
++	if (of_property_present(dev->of_node, "vdd-refgen-supply")) {
++		phy->refgen = devm_regulator_get_optional(dev, "vdd-refgen");
++		if (IS_ERR(phy->refgen))
++			return dev_err_probe(dev, PTR_ERR(phy->refgen),
++					     "failed to get REFGEN supply\n");
++	}
+ 
+ 	phy_set_drvdata(phy->phy, phy);
+ 

@@ -1,0 +1,133 @@
+--- a/drivers/gpu/drm/msm/msm_gpu.c
++++ b/drivers/gpu/drm/msm/msm_gpu.c
+@@ -18,6 +18,7 @@
+ #include <linux/sched/task.h>
+ #include <linux/sched/mm.h>
+ #include <linux/utsname.h>
++#include <linux/moduleparam.h>
+ 
+ /*
+  * Power Management:
+@@ -476,6 +477,7 @@
+ 
+ 	WRITE_ONCE(gpu->wedged, true);
+ 	timer_delete_sync(&gpu->hangcheck_timer);
++	hrtimer_cancel(&gpu->retire_poll);
+ 	DRM_DEV_ERROR(&gpu->pdev->dev, "GPU recovery failed: %d; device wedged\n", error);
+ 	if (quiesced)
+ 		msm_gpu_fail_submits(gpu);
+@@ -695,6 +697,54 @@
+ 	mutex_unlock(&gpu->lock);
+ }
+ 
++static unsigned int opd_retire_poll_ms = 0;
++module_param_named(retire_poll_ms, opd_retire_poll_ms, uint, 0644);
++MODULE_PARM_DESC(retire_poll_ms, "OPD2409 optional GPU fence retire poll interval in ms (0=disabled, pure HW IRQ)");
++
++static enum hrtimer_restart opd_retire_poll_fn(struct hrtimer *t)
++{
++	struct msm_gpu *gpu = container_of(t, struct msm_gpu, retire_poll);
++	unsigned int poll_ms = READ_ONCE(opd_retire_poll_ms);
++	bool pending = false;
++	int i;
++
++	if (!poll_ms)
++		return HRTIMER_NORESTART;
++
++	for (i = 0; i < gpu->nr_rings; i++) {
++		struct msm_ringbuffer *ring = gpu->rb[i];
++
++		if (!ring || !ring->memptrs || !ring->fctx)
++			continue;
++
++		if (fence_after(ring->memptrs->fence, ring->fctx->completed_fence)) {
++			int n = atomic_inc_return(&gpu->retire_poll_rescued);
++
++			if (n <= 48)
++				dev_info(&gpu->pdev->dev,
++					 "OPD-POLL-RESCUE#%d ring%d fence_mem=%u done=%u after %lld us\n",
++					 n, i, ring->memptrs->fence, ring->fctx->completed_fence,
++					 ktime_to_us(ktime_sub(ktime_get(), gpu->retire_poll_submit_time)));
++		}
++	}
++
++	msm_gpu_retire(gpu);
++
++	for (i = 0; i < gpu->nr_rings; i++) {
++		struct msm_ringbuffer *ring = gpu->rb[i];
++
++		if (ring && ring->fctx &&
++		    fence_after(ring->fctx->last_fence, ring->fctx->completed_fence))
++			pending = true;
++	}
++
++	if (!pending)
++		return HRTIMER_NORESTART;
++
++	hrtimer_forward_now(t, ms_to_ktime(poll_ms));
++	return HRTIMER_RESTART;
++}
++
+ static void hangcheck_timer_reset(struct msm_gpu *gpu)
+ {
+ 	struct msm_drm_private *priv = gpu->dev->dev_private;
+@@ -942,6 +992,15 @@
+ 	pm_runtime_put(&gpu->pdev->dev);
+ 	hangcheck_timer_reset(gpu);
+ 
++	{
++		unsigned int poll_ms = READ_ONCE(opd_retire_poll_ms);
++
++		if (poll_ms && !hrtimer_is_queued(&gpu->retire_poll)) {
++			gpu->retire_poll_submit_time = ktime_get();
++			hrtimer_start(&gpu->retire_poll, ms_to_ktime(poll_ms), HRTIMER_MODE_REL_SOFT);
++		}
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1040,6 +1099,8 @@
+ 		priv->hangcheck_period /= 2;
+ 
+ 	timer_setup(&gpu->hangcheck_timer, hangcheck_handler, 0);
++	hrtimer_setup(&gpu->retire_poll, opd_retire_poll_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
++	atomic_set(&gpu->retire_poll_rescued, 0);
+ 
+ 	/* Map registers: */
+ 	gpu->mmio = msm_ioremap(pdev, config->ioname);
+@@ -1161,6 +1222,8 @@
+ 
+ 	DBG("%s", gpu->name);
+ 
++	hrtimer_cancel(&gpu->retire_poll);
++
+ 	for (i = 0; i < ARRAY_SIZE(gpu->rb); i++) {
+ 		msm_ringbuffer_destroy(gpu->rb[i]);
+ 		gpu->rb[i] = NULL;
+--- a/drivers/gpu/drm/msm/msm_gpu.h
++++ b/drivers/gpu/drm/msm/msm_gpu.h
+@@ -10,6 +10,7 @@
+ #include <linux/adreno-smmu-priv.h>
+ #include <linux/clk.h>
+ #include <linux/devfreq.h>
++#include <linux/hrtimer.h>
+ #include <linux/interconnect.h>
+ #include <linux/pm_opp.h>
+ #include <linux/regulator/consumer.h>
+@@ -240,6 +241,15 @@
+ #define DRM_MSM_HANGCHECK_DEFAULT_PERIOD 500 /* in ms */
+ #define DRM_MSM_HANGCHECK_PROGRESS_RETRIES 3
+ 	struct timer_list hangcheck_timer;
++
++	/*
++	 * OPD2409: Adreno 830 retire interrupts are not retiring submits promptly,
++	 * causing ~1s hangcheck-timer stalls. Poll ring fences at retire_poll_ms
++	 * while work is pending (0 wakeups when GPU is idle).
++	 */
++	struct hrtimer retire_poll;
++	ktime_t retire_poll_submit_time;
++	atomic_t retire_poll_rescued;
+ 
+ 	/* work for handling GPU recovery: */
+ 	struct kthread_work recover_work;

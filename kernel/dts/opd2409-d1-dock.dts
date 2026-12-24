@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * D1-Dock OPPO Pad 4 Pro (OPD2409) Production Native Ubuntu 26.04 + GNOME Desktop DTS
+ * with Full Type-C Dock (USB 3.x Host + Dual-Role OTG + PD) + DisplayPort/HDMI Output +
+ * HDMI Audio + 6x AW88261 Internal Speakers + Dual Microphones (WCD939x).
+ *
+ * Keeps opd2409-d1.dts (USB 2.0 peripheral recovery) intact as a separate fallback DTB.
+ * All hardware nodes, regulators, I2C addresses, GPIOs, and firmware hashes verified
+ * against OPD2409 ColorOS C.35 stock live.dtb and survey evidence.
+ */
+#include "sm8750-erhai.dts"
+
+/ {
+	model = "OPPO Pad 4 Pro (OPD2409)";
+	compatible = "oppo,opd2409", "qcom,sm8750";
+	qcom,mainline-model = "OPPO Pad 4 Pro (OPD2409)";
+	qcom,mainline-compatible = "oppo,opd2409", "qcom,sm8750";
+
+	chosen {
+		bootargs = "console=ttynull loglevel=5 panic=15 mem_sleep_default=s2idle oplusboot.prjname=24924 opd.root=PARTLABEL=linux_rootfs rdinit=/init";
+	};
+
+	memory@a0000000 {
+		device_type = "memory";
+		/* 100% clean unreserved System RAM from live OPD2409 C.35 /proc/iomem */
+		reg = <0x0 0xa3e80000 0x0 0x05e80000>,
+		      <0x0 0xaa110000 0x0 0x05eee000>,
+		      <0x0 0xb0000000 0x0 0x06942000>,
+		      <0x0 0xb81c0000 0x0 0x05770000>,
+		      <0x0 0xbe360000 0x0 0x0a0a0000>,
+		      <0x0 0xd5100000 0x0 0x00f00000>,
+		      <0x0 0xe3720000 0x0 0x01ce0000>,
+		      <0x8 0x85c40000 0x0 0x29abd000>,
+		      <0x8 0xb0000000 0x0 0x05500000>,
+		      <0x9 0x00000000 0x2 0xeb3de000>;
+	};
+
+	reserved-memory {
+		reserved@9b09c000 {
+			reg = <0 0x9b09c000 0 0x4000>;
+			no-map;
+		};
+		reserved@9eb80000 {
+			reg = <0 0x9eb80000 0 0x80000>;
+			no-map;
+		};
+		reserved@a4f00000 {
+			reg = <0 0xa4f00000 0 0x8000>;
+			no-map;
+		};
+		reserved@bd930000 {
+			reg = <0 0xbd930000 0 0x800000>;
+			no-map;
+		};
+		splash_region@fc800000 {
+			reg = <0 0xfc800000 0 0x2b00000>;
+			no-map;
+		};
+		ramoops@afff00000 {
+			/delete-property/ compatible;
+			/delete-property/ record-size;
+			/delete-property/ console-size;
+			/delete-property/ pmsg-size;
+			no-map;
+		};
+	};
+
+	/* Wave-2B: ADSP + pmic-glink (Battery + Type-C OTG/PD/DP) + OPD2409 Audio enabled */
+	reboot-mode { status = "disabled"; };
+	pmic-glink { status = "okay"; };
+	sound {
+		model = "OPD2409";
+		status = "okay";
+	};
+	audio-codec { status = "okay"; };
+	regulator-spk-amp-dvdd { status = "okay"; };
+	wcn7860-pmu { status = "okay"; };
+};
+
+/* Reserve SDAM2 for OPD-S9 trace; keep untested Wave-3 subsystems disabled */
+&ice { status = "disabled"; };
+&pmk8550_sdam_2 { status = "disabled"; };
+&pmk8550_rtc { status = "okay"; };
+&iris { status = "disabled"; };
+/*
+ * Dual Cameras enabled (100% verified against OPD2409 ColorOS C.35 stock live.dtb):
+ *  - Rear (cam-sensor0): cci0_i2c1@0x36 (chip ID 0xc658 -> sc1300cs), csiphy4, MCLK1,
+ *    pm8550ve gpio5 reset, L16B 2.8V / L1I 1.2V / L4B 1.8V + CN3927@0x0c (L9B 2.8V)
+ *  - Front (cam-sensor1): i2c9@0x10 (chip ID 0xd154 -> sc820cs), csiphy5, MCLK4,
+ *    tlmm gpio7 reset, L16B 2.8V / L11B 1.2V / L4B 1.8V
+ */
+&camss { status = "okay"; };
+&cci0 { status = "okay"; };
+&csiphy4 { status = "okay"; };
+&csiphy5 { status = "okay"; };
+&gpi_dma2 {
+	/*
+	 * ColorOS leaves gpi_dma800000_gpii1 (GIC_SPI 589) allocated across
+	 * zero-flash kexec for i2c@884000; mask off GPII 1 so Linux allocates
+	 * clean GPII 2..4 (0x1c) for front camera i2c9 (sc820cs).
+	 */
+	dma-channel-mask = <0x1c>;
+};
+&i2c9 { status = "okay"; };
+&i2c_hub_2 { status = "disabled"; };
+&i2c_hub_3 { status = "disabled"; };
+&i2c_hub_8 { status = "disabled"; };
+&pps_cp_primary { status = "disabled"; };
+&pps_cp_secondary { status = "disabled"; };
+&cps8601 { status = "disabled"; };
+&pm8550_flash { status = "disabled"; };
+&lpass_vamacro { status = "okay"; };
+&lpass_wsamacro { status = "disabled"; };
+&lpass_wsa2macro { status = "disabled"; };
+&adsp_rpc_remote_heap_mem { status = "disabled"; };
+&remoteproc_cdsp { status = "disabled"; };
+&remoteproc_soccp { status = "disabled"; };
+&smp2p_soccp { status = "disabled"; };
+
+/* Live-verified OPD2409 ADSP firmware */
+&remoteproc_adsp {
+	firmware-name = "qcom/sm8750/oppo/opd2409/adsp.mdt",
+			"qcom/sm8750/oppo/opd2409/adsp_dtb.mdt";
+	status = "okay";
+};
+
+/* Full Type-C Dock: Dual-Role USB 3.x OTG + DisplayPort Alt Mode + WCD939x SBU AUX Mux */
+&i2c3 { status = "okay"; };
+&usb_hsphy {
+	vdd-refgen-supply = <&vreg_l1f_0p88>;
+	status = "okay";
+};
+&usb { status = "okay"; };
+&usb_dp_qmpphy { status = "okay"; };
+&mdss_dp0 { status = "okay"; };
+
+/* 6x AW88261 Internal Speakers (OPD2409 verified stock ACF SHA-256: 97ae5a34...) + WCD939x Mic */
+&i2c_hub_4 { status = "okay"; };
+&spk_amp3 { firmware-name = "awinic/opd2409/aw88261_acf.bin"; };
+&spk_amp1 { firmware-name = "awinic/opd2409/aw88261_acf.bin"; };
+&spk_amp5 { firmware-name = "awinic/opd2409/aw88261_acf.bin"; };
+
+&i2c_hub_9 { status = "okay"; };
+&spk_amp0 { firmware-name = "awinic/opd2409/aw88261_acf.bin"; };
+&spk_amp2 { firmware-name = "awinic/opd2409/aw88261_acf.bin"; };
+&spk_amp6 { firmware-name = "awinic/opd2409/aw88261_acf.bin"; };
+
+&lpass_rxmacro { status = "okay"; };
+&lpass_txmacro { status = "okay"; };
+&swr1 { status = "okay"; };
+&swr2 { status = "okay"; };
+
+/* Live-verified Wave-1 desktop hardware */
+&ufs_mem_hc {
+	/delete-property/ msi-parent;
+	/delete-property/ qcom,ice;
+	status = "okay";
+};
+&ufs_mem_phy { status = "okay"; };
+
+&mdss { status = "okay"; };
+&mdss_dsi0 { status = "okay"; };
+&mdss_dsi0_phy { status = "okay"; };
+&mdss_dsi1 { status = "okay"; };
+&mdss_dsi1_phy { status = "okay"; };
+&panel { status = "okay"; };
+&i2c11 { status = "okay"; };
+&i2c_master_hub_0 { status = "okay"; };
+&i2c_hub_0 { status = "okay"; };
+&panel_backlight {
+	default-brightness-level = <0>;
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
+	opp-table {
+		/delete-node/ opp-1150000000;
+		/delete-node/ opp-1200000000;
+	};
+};
+&gmu { status = "okay"; };
+&gpu_zap_shader {
+	firmware-name = "qcom/sm8750/oppo/opd2409/gen80000_zap.mbn";
+};
+
+&spi4 { status = "okay"; };
+&pogo_kb_pwr { status = "okay"; };
+&uart_kb { status = "okay"; };
+
+&pcie0 { status = "okay"; };
+&pcie0_phy { status = "okay"; };
+&uart14 { status = "okay"; };
+
+&pmk8550_vadc {
+	channel@303 {
+		reg = <0x303>;
+		label = "pmic-sid3-die";
+		qcom,pre-scaling = <1 1>;
+	};
+	channel@503 {
+		reg = <0x503>;
+		label = "pmic-sid5-die";
+		qcom,pre-scaling = <1 1>;
+	};
+	channel@603 {
+		reg = <0x603>;
+		label = "pmic-sid6-die";
+		qcom,pre-scaling = <1 1>;
+	};
+	channel@703 {
+		reg = <0x703>;
+		label = "pmic-sid7-die";
+		qcom,adc5-gen4;
+		qcom,pre-scaling = <1 1>;
+	};
+	channel@803 {
+		reg = <0x803>;
+		label = "pmic-sid8-die";
+		qcom,pre-scaling = <1 1>;
+	};
+	channel@903 {
+		reg = <0x903>;
+		label = "pmic-sid9-die";
+		qcom,pre-scaling = <1 1>;
+	};
+};

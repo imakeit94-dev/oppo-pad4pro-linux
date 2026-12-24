@@ -1,0 +1,11 @@
+{
+  "uuid": "osk-toggle@opd2409",
+  "name": "Tablet OSK Top-Bar Toggle",
+  "description": "Adds a one-tap keyboard toggle button to the GNOME Shell 50 top bar to summon or hide the on-screen keyboard inside any app (including XWayland, Chrome, terminals, and Electron apps).",
+  "shell-version": [
+    "50"
+  ],
+  "session-modes": [
+    "user"
+  ]
+}

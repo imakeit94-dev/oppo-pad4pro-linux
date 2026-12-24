@@ -1,0 +1,13 @@
+evdev:name:*Pad*Keyboard*Consumer Control:*
+ ID_INPUT_KEYBOARD=1
+ KEYBOARD_KEY_c0224=esc
+
+evdev:input:b0005v22D9*
+ KEYBOARD_KEY_c0224=esc
+
+evdev:name:COOSTART-OP132 Consumer Control:*
+ ID_INPUT_KEYBOARD=1
+ KEYBOARD_KEY_c0224=esc
+
+evdev:input:b0005v21CEpB907*
+ KEYBOARD_KEY_c0224=esc

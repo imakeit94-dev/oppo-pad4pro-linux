@@ -1,0 +1,15 @@
+[OPPO Pad 4 Pro / OnePlus Pad 2 Pro Keyboard Touchpad]
+MatchBus=bluetooth
+MatchVendor=0x22D9
+MatchUdevType=touchpad
+AttrEventCode=-BTN_RIGHT
+AttrInputProp=+INPUT_PROP_BUTTONPAD
+
+[COOSTART-OP132 Touchpad]
+MatchName=COOSTART-OP132 Touchpad
+MatchBus=bluetooth
+MatchVendor=0x21CE
+MatchProduct=0xB907
+MatchUdevType=touchpad
+AttrEventCode=-BTN_RIGHT
+AttrInputProp=+INPUT_PROP_BUTTONPAD

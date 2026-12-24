@@ -1,0 +1,13 @@
+[Unit]
+Description=OPD2409 USB-C CDC-NCM (172.16.42.1) + CDC-ACM gadget (peripheral DTB only)
+ConditionPathExists=/sys/class/udc/a600000.usb
+After=network-pre.target
+Before=network.target ssh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/opd-usb-gadget-ncm.sh
+
+[Install]
+WantedBy=multi-user.target

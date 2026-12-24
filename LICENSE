@@ -1,0 +1,19 @@
+GNU GENERAL PUBLIC LICENSE
+Version 2, June 1991
+
+This project contains Linux kernel patches, Device Tree sources, GKI 6.6
+kexec loader modules, desktop configuration scripts, and an Android launcher
+helper for OPPO Pad 4 Pro (OPD2409 / SM8750P).
+
+Unless explicitly marked with a different SPDX-License-Identifier header in
+the individual file (such as BSD-3-Clause in Device Tree files or MIT/GPL
+in GNOME Shell extensions), all kernel patches, C/assembly sources, and
+scripts in this repository are licensed under the GNU General Public License
+version 2 only (SPDX-License-Identifier: GPL-2.0-only).
+
+You should have received a copy of the GNU General Public License v2 along
+with this program; if not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0.html>.
+
+No proprietary OPPO, OnePlus, or Qualcomm firmware binaries are included or
+redistributed in this repository. Users must extract required firmware files
+from their own device.

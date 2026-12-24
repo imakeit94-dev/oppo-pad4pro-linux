@@ -1,0 +1,6 @@
+id=opd2409_ubuntu_launcher
+name=OPD2409 Ubuntu 26.04 启动器
+version=v1.0
+versionCode=1
+author=OPD2409 Mainline
+description=零闪存一键热启动原生 Ubuntu 26.04 + GNOME 50（在 KernelSU 模块页点击 Action 即可直接进入无限时日常模式）

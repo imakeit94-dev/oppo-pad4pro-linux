@@ -1,0 +1,183 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Assign OPD2409 WCN7860 Wi-Fi 7 a stable per-unit locally-administered MAC address."""
+import argparse
+import fcntl
+import hashlib
+import os
+import re
+import socket
+import struct
+import sys
+from pathlib import Path
+
+STATE_DIR = Path('/var/lib/opd2409')
+ADDRESS_FILE = STATE_DIR / 'wifi-address'
+DRIVER_PREFIX = 'ath12k'
+SIOCGIFFLAGS = 0x8913
+SIOCGIFHWADDR = 0x8927
+SIOCSIFHWADDR = 0x8924
+IFF_UP = 0x1
+ARPHRD_ETHER = 1
+IFNAMSIZ = 16
+ADDRESS_RE = re.compile(r'^[0-9A-F]{2}(:[0-9A-F]{2}){5}$')
+
+
+def say(msg):
+    print(f'opd-wifi-address: {msg}', file=sys.stderr, flush=True)
+
+
+class Failed(Exception):
+    pass
+
+
+def read_identifier():
+    for node in sorted(Path('/sys/class/block').glob('sd*/device/serial')):
+        try:
+            value = re.sub(r'[^0-9A-Za-z]', '', node.read_text())
+        except OSError:
+            continue
+        if len(value) >= 8:
+            return 'ufs-serial', value
+    for path, source, least in (
+        (Path('/sys/devices/soc0/serial_number'), 'soc-serial', 4),
+        (Path('/etc/machine-id'), 'machine-id', 8),
+    ):
+        try:
+            value = re.sub(r'[^0-9A-Za-z]', '', path.read_text())
+        except OSError:
+            continue
+        if len(value) >= least:
+            return source, value
+    raise Failed('no per-unit identifier available')
+
+
+def derive():
+    source, material = read_identifier()
+    seed = f'opd2409-wifi-address v1\n{source}\n{material}\n'.encode()
+    digest = hashlib.sha256(seed).digest()[:6]
+    octets = [(digest[0] | 0x02) & 0xfe, *digest[1:]]
+    return source, ':'.join(f'{b:02X}' for b in octets)
+
+
+def usable(addr):
+    return bool(ADDRESS_RE.match(addr)) and addr not in ('00:00:00:00:00:00', 'FF:FF:FF:FF:FF:FF') and not (int(addr[:2], 16) & 1)
+
+
+def read_stored():
+    try:
+        for line in ADDRESS_FILE.read_text().splitlines():
+            line = re.sub(r'#.*', '', line).strip().upper()
+            if line:
+                return line
+    except OSError:
+        return None
+    return None
+
+
+def store(addr):
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = ADDRESS_FILE.with_suffix('.new')
+        tmp.write_text(addr + '\n')
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, ADDRESS_FILE)
+        return True
+    except OSError as e:
+        say(f'could not write {ADDRESS_FILE} ({e}); continuing')
+        return False
+
+
+def wanted():
+    stored = read_stored()
+    if stored is not None:
+        if not usable(stored):
+            raise Failed(f'invalid stored MAC {stored!r}')
+        return stored, str(ADDRESS_FILE)
+    source, addr = derive()
+    if not usable(addr):
+        raise Failed(f'invalid derived MAC {addr!r}')
+    store(addr)
+    return addr, source
+
+
+def interfaces():
+    found = []
+    for p in sorted(Path('/sys/class/net').iterdir()):
+        try:
+            drv = (p / 'device' / 'driver').resolve().name
+        except OSError:
+            continue
+        if drv.startswith(DRIVER_PREFIX):
+            found.append(p.name)
+    return found
+
+
+class Iface:
+    def __init__(self, name):
+        self.name = name
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def close(self):
+        self.sock.close()
+
+    def _ioctl(self, req, payload):
+        return fcntl.ioctl(self.sock.fileno(), req, struct.pack(f'{IFNAMSIZ}s', self.name.encode()) + payload)
+
+    def address(self):
+        ans = self._ioctl(SIOCGIFHWADDR, bytes(16))
+        return ':'.join(f'{b:02X}' for b in ans[18:24])
+
+    def up(self):
+        ans = self._ioctl(SIOCGIFFLAGS, bytes(16))
+        flags, = struct.unpack('<H', ans[IFNAMSIZ:IFNAMSIZ + 2])
+        return bool(flags & IFF_UP)
+
+    def set_address(self, addr):
+        octets = bytes(int(p, 16) for p in addr.split(':'))
+        self._ioctl(SIOCSIFHWADDR, struct.pack('<H6s8x', ARPHRD_ETHER, octets))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument('--generate', action='store_true')
+    g.add_argument('--apply', action='store_true')
+    g.add_argument('--show', action='store_true')
+    ap.add_argument('--force', action='store_true')
+    ap.add_argument('interface', nargs='?')
+    args = ap.parse_args()
+    try:
+        if args.generate:
+            if ADDRESS_FILE.exists() and not args.force:
+                return 0
+            source, addr = derive()
+            store(addr)
+            say(f'derived {addr} from {source}')
+            return 0
+        if args.show:
+            print(read_stored() or derive()[1])
+            return 0
+        addr, source = wanted()
+        name = args.interface if (args.interface and Path('/sys/class/net', args.interface).exists()) else None
+        if not name:
+            found = interfaces()
+            if not found:
+                raise Failed(f'no {DRIVER_PREFIX} interface found')
+            name = found[0]
+        iface = Iface(name)
+        try:
+            if iface.address() == addr or iface.up():
+                return 0
+            iface.set_address(addr)
+            say(f'{name} -> {addr} ({source})')
+            return 0
+        finally:
+            iface.close()
+    except (Failed, OSError) as e:
+        say(str(e))
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

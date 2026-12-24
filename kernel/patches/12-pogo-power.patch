@@ -1,0 +1,65 @@
+--- a/drivers/input/keyboard/oneplus-pogo-keyboard.c
++++ b/drivers/input/keyboard/oneplus-pogo-keyboard.c
+@@ -124,6 +124,7 @@
+ 
+ enum pogo_kb_state {
+ 	POGO_KB_IDLE,		/* supply off, waiting for the attach edge */
++	POGO_KB_FAULT,		/* supply state unknown; no more sampling */
+ 	POGO_KB_DETECT,		/* supply off, debouncing an attach edge */
+ 	POGO_KB_RECHECK,	/* supply off, sampling the sense line */
+ 	POGO_KB_POWERED,	/* supply on, waiting for the first packet */
+@@ -937,6 +938,9 @@
+ 
+ static void pogo_kb_enter_recheck(struct pogo_kb *kb)
+ {
++	if (kb->state == POGO_KB_FAULT)
++		return;
++
+ 	kb->state = POGO_KB_RECHECK;
+ 	kb->asserted = 0;
+ 	kb->released = 0;
+@@ -950,8 +954,13 @@
+ 	pogo_kb_unregister_inputs(kb);
+ 
+ 	ret = regulator_disable(kb->vdd);
+-	if (ret)
++	if (ret) {
++		/* The sense line is valid only while power is off. Leave
++		 * this instance stopped if that could not be established.
++		 */
++		kb->state = POGO_KB_FAULT;
+ 		dev_err(kb->dev, "failed to switch off the connector: %d\n", ret);
++	}
+ 
+ 	gpiod_set_value_cansleep(kb->tx_en, 0);
+ 	serdev_device_close(kb->serdev);
+@@ -1061,6 +1070,7 @@
+ 
+ 	switch (kb->state) {
+ 	case POGO_KB_IDLE:
++	case POGO_KB_FAULT:
+ 		break;
+ 	case POGO_KB_DETECT:
+ 		pogo_kb_sample(kb, POGO_KB_DETECT_ATTACH, POGO_KB_DETECT_ABORT,
+@@ -1279,8 +1289,12 @@
+ 		if (ret)
+ 			dev_warn(dev, "keyboard did not confirm sleep: %d\n", ret);
+ 		break;
++	case POGO_KB_FAULT:
++		break;
+ 	case POGO_KB_POWERED:
+ 		pogo_kb_power_down(kb);
++		if (kb->state == POGO_KB_FAULT)
++			break;
+ 		fallthrough;
+ 	case POGO_KB_DETECT:
+ 	case POGO_KB_RECHECK:
+@@ -1327,7 +1341,7 @@
+ 
+ 	if (kb->state == POGO_KB_IDLE)
+ 		pogo_kb_enter_idle(kb);
+-	else
++	else if (kb->state != POGO_KB_FAULT)
+ 		pogo_kb_schedule(kb, POGO_KB_MONITOR_PERIOD_MS);
+ 
+ 	mutex_unlock(&kb->lock);

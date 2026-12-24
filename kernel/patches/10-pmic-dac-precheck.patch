@@ -1,0 +1,70 @@
+--- a/drivers/thermal/qcom/qcom-spmi-temp-alarm.c
++++ b/drivers/thermal/qcom/qcom-spmi-temp-alarm.c
+@@ -556,6 +556,51 @@
+ 	return ret;
+ }
+ 
++/* Include retained stages in the order check before the first bus write. */
++struct qpnp_tm_dac_plan {
++	long stage[STAGE_COUNT];
++	unsigned int next;
++};
++
++static int qpnp_tm_dac_plan_trip(struct thermal_trip *trip, void *data)
++{
++	struct qpnp_tm_dac_plan *plan = data;
++	unsigned int index = plan->next;
++	int temp = trip->temperature;
++	u8 reg;
++
++	if (index >= STAGE_COUNT || temp < TEMP_DAC_MIN ||
++	    temp > temp_dac_max[index])
++		return -EINVAL;
++
++	reg = TEMP_DAC_TEMP_TO_REG(temp);
++	plan->stage[index] = TEMP_DAC_REG_TO_TEMP(reg);
++	plan->next++;
++	return 0;
++}
++
++/*
++ * Called by the first configure callback with the thermal zone and
++ * chip locks held. Walk the same list without taking the zone lock twice.
++ * No cached thresholds, hardware state, or trip cookies change here.
++ */
++static int qpnp_tm_dac_precheck(struct qpnp_tm_chip *chip)
++{
++	struct qpnp_tm_dac_plan plan = {};
++	int ret, i;
++
++	memcpy(plan.stage, chip->temp_thresh_map, sizeof(plan.stage));
++	ret = for_each_thermal_trip(chip->tz_dev, qpnp_tm_dac_plan_trip, &plan);
++	if (ret)
++		return ret;
++
++	for (i = 1; i < STAGE_COUNT; i++)
++		if (plan.stage[i] <= plan.stage[i - 1])
++			return -EINVAL;
++
++	return 0;
++}
++
+ /* Configure TEMP_DAC registers based on DT thermal_zone trips */
+ static int qpnp_tm_gen2_rev2_configure_trip_temps_cb(struct thermal_trip *trip, void *data)
+ {
+@@ -563,9 +608,15 @@
+ 	int ret;
+ 
+ 	mutex_lock(&chip->lock);
++	if (!chip->ntrips) {
++		ret = qpnp_tm_dac_precheck(chip);
++		if (ret)
++			goto out;
++	}
+ 	trip->priv = THERMAL_INT_TO_TRIP_PRIV(chip->ntrips);
+ 	ret = qpnp_tm_gen2_rev2_set_temp_thresh(chip, chip->ntrips, trip->temperature);
+ 	chip->ntrips++;
++out:
+ 	mutex_unlock(&chip->lock);
+ 
+ 	return ret;

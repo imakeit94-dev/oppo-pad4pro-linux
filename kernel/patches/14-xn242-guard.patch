@@ -1,0 +1,39 @@
+Subject: [LOCAL EXPERIMENT] drm/panel: nt36536: reject incomplete XN242 DSC timing
+
+The OPD2409 port uses two 8 bpp compressed links. XN242 prepare depends
+on the host having populated the picture size, RC model, mux word size
+and slice chunk, shared by both links. Do not attempt DSC recomputation
+or the panel power sequence if a cold host stopped before timing setup.
+
+These checks only validate the shared data. They cannot detect every
+failure of the secondary link or stale state carried across a resume.
+Do not change the panel table, mode clocks or command stream.
+
+OPD2409 host and isolated link tests only. No hardware validation.
+
+diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36536.c b/drivers/gpu/drm/panel/panel-novatek-nt36536.c
+--- a/drivers/gpu/drm/panel/panel-novatek-nt36536.c
++++ b/drivers/gpu/drm/panel/panel-novatek-nt36536.c
+@@ -575,6 +575,22 @@
+ 	struct novatek *ctx = to_novatek(panel);
+ 	int ret;
+ 
++	/*
++	 * Both links share this configuration. The host normally populates
++	 * it before panel prepare, but its pre-enable callback can return
++	 * early without reporting failure to the bridge chain. Do not run
++	 * RC arithmetic or enable the rails with an incomplete cold mode.
++	 * Both XN242 refresh rates use the same active dimensions.
++	 */
++	if (ctx->dsc.pic_width != ctx->desc->modes[0].hdisplay ||
++	    ctx->dsc.pic_height != ctx->desc->modes[0].vdisplay ||
++	    ctx->dsc.mux_word_size != DSC_MUX_WORD_SIZE_8_10_BPC ||
++	    ctx->dsc.rc_model_size != DSC_RC_MODEL_SIZE_CONST ||
++	    ctx->dsc.slice_chunk_size != ctx->dsc.slice_width) {
++		dev_err(&ctx->dsi[0]->dev, "Incomplete XN242 DSC timing\n");
++		return -EINVAL;
++	}
++
+ 	ret = drm_dsc_setup_rc_params(&ctx->dsc, DRM_DSC_1_2_444);
+ 	if (ret)
+ 		return ret;

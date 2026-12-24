@@ -1,0 +1,99 @@
+--- a/drivers/gpu/drm/msm/adreno/a8xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a8xx_gpu.c
+@@ -1194,8 +1194,33 @@
+ irqreturn_t a8xx_irq(struct msm_gpu *gpu)
+ {
+ 	struct msm_drm_private *priv = gpu->dev->dev_private;
+-	u32 status = gpu_read(gpu, REG_A8XX_RBBM_INT_0_STATUS);
++	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
++	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
++	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
++	bool use_keepalive = !adreno_has_gmu_wrapper(adreno_gpu) &&
++			     gmu->initialized && gmu->mmio;
++	u32 status = 0, fence_ctrl = 0, unmasked = 0;
++	bool completed = false;
++	bool retired_zero_status = false;
+ 
++	/*
++	 * Mirror Gen8 KGSL / a6xx_irq: hold GMU keepalive and wait for the
++	 * AHB fence to clear before reading RBBM_INT_0_STATUS.
++	 */
++	if (use_keepalive) {
++		gmu_write(gmu, REG_A8XX_GMU_GMU_PWR_COL_KEEPALIVE, 1);
++		if (gmu_poll_timeout_atomic(gmu, REG_A6XX_GMU_AO_AHB_FENCE_CTRL,
++					    fence_ctrl, !fence_ctrl, 1, 100)) {
++			unmasked = gmu_read(gmu, REG_A6XX_GMU_RBBM_INT_UNMASKED_STATUS);
++			dev_err_ratelimited(&gpu->pdev->dev,
++					    "a8xx irq fence poll timeout, fence_ctrl=0x%x, unmasked=0x%x\n",
++					    fence_ctrl, unmasked);
++			goto done;
++		}
++	}
++
++	status = gpu_read(gpu, REG_A8XX_RBBM_INT_0_STATUS);
++
+ 	gpu_write(gpu, REG_A8XX_RBBM_INT_CLEAR_CMD, status);
+ 
+ 	if (priv->disable_err_irq) {
+@@ -1234,7 +1259,49 @@
+ 	if (status & A6XX_RBBM_INT_0_MASK_SWFUSEVIOLATION)
+ 		a8xx_sw_fuse_violation_irq(gpu);
+ 
+-	if (status & A6XX_RBBM_INT_0_MASK_CP_CACHE_FLUSH_TS) {
++	completed = !!(status & A6XX_RBBM_INT_0_MASK_CP_CACHE_FLUSH_TS);
++
++	/*
++	 * On OPD2409 Adreno 830 v2, gpu-irq (GIC_SPI 300) fires promptly on
++	 * every submit completion with updated ring->memptrs->fence even when
++	 * RBBM_INT_0_STATUS reads 0. Retire directly from the hardware ISR so
++	 * fences signal in <0.2 ms with zero timer polling.
++	 */
++	if (!completed && !status) {
++		int i;
++
++		for (i = 0; i < gpu->nr_rings; i++) {
++			struct msm_ringbuffer *ring = gpu->rb[i];
++
++			if (ring && ring->memptrs && ring->fctx &&
++			    fence_after(ring->memptrs->fence, ring->fctx->completed_fence)) {
++				completed = true;
++				retired_zero_status = true;
++				break;
++			}
++		}
++	}
++
++	{
++		static atomic_t opd_irq_n = ATOMIC_INIT(0);
++		int n = atomic_inc_return(&opd_irq_n);
++
++		if (n <= 16) {
++			struct msm_ringbuffer *r0 = (gpu->nr_rings > 0) ? gpu->rb[0] : NULL;
++			u32 fm = (r0 && r0->memptrs) ? r0->memptrs->fence : 0;
++			u32 lf = (r0 && r0->fctx) ? r0->fctx->last_fence : 0;
++			u32 cf = (r0 && r0->fctx) ? r0->fctx->completed_fence : 0;
++
++			if (use_keepalive)
++				unmasked = gmu_read(gmu, REG_A6XX_GMU_RBBM_INT_UNMASKED_STATUS);
++			dev_info(&gpu->pdev->dev,
++				 "OPD-IRQ#%d status=0x%08x unmasked=0x%08x ka=%d zero_retire=%d fence_mem=%u last=%u done=%u\n",
++				 n, status, unmasked, use_keepalive ? 1 : 0,
++				 retired_zero_status ? 1 : 0, fm, lf, cf);
++		}
++	}
++
++	if (completed) {
+ 		msm_gpu_retire(gpu);
+ 		a8xx_preempt_trigger(gpu);
+ 	}
+@@ -1242,6 +1309,10 @@
+ 	if (status & A6XX_RBBM_INT_0_MASK_CP_SW)
+ 		a8xx_preempt_irq(gpu);
+ 
++done:
++	if (use_keepalive && !(status & A6XX_RBBM_INT_0_MASK_RBBM_HANG_DETECT))
++		gmu_write(gmu, REG_A8XX_GMU_GMU_PWR_COL_KEEPALIVE, 0);
++
+ 	return IRQ_HANDLED;
+ }
+ 

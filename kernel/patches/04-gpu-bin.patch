@@ -1,0 +1,24 @@
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -2670,6 +2670,21 @@
+ 	int ret;
+ 
+ 	ret = a6xx_read_speedbin(dev, a6xx_gpu, info, &speedbin);
++	/*
++	 * OPD2409 local link experiment only. The known Android power
++	 * table matches bin 232. A SKU fallback can expose the very same
++	 * frequencies, so never infer or write a fuse value from that list.
++	 * The generic unknown-bin fallback selects up to 1200 MHz.
++	 */
++	if (of_machine_is_compatible("oppo,opd2409")) {
++		if (ret)
++			return dev_err_probe(dev, ret, "OPD2409 GPU speed bin unavailable\n");
++		if (info->family != ADRENO_8XX_GEN1 ||
++		    !of_device_is_compatible(dev->of_node, "qcom,adreno-44050001") ||
++		    speedbin != 232 || fuse_to_supp_hw(info, speedbin) != BIT(2))
++			return dev_err_probe(dev, -ERANGE, "OPD2409 GPU bin unverified\n");
++	}
++
+ 	/*
+ 	 * -ENOENT means that the platform doesn't support speedbin which is
+ 	 * fine

@@ -1,0 +1,179 @@
+--- a/drivers/gpu/drm/panel/panel-novatek-nt36536.c
++++ b/drivers/gpu/drm/panel/panel-novatek-nt36536.c
+@@ -34,6 +34,9 @@
+ 	struct gpio_desc *reset_gpio;
+ 	struct regulator_bulk_data *supplies;
+ 	struct backlight_device *backlight;
++	/* XN242 only. Protected by the panel core's follower lock. */
++	bool xn242_ready;
++	bool xn242_fault;
+ };
+ 
+ struct panel_desc {
+@@ -360,14 +363,39 @@
+ 	},
+ };
+ 
+-static void csot_xn242_reset(struct novatek *ctx)
+-{
+-	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++static int csot_xn242_reset(struct novatek *ctx)
++{
++	int ret;
++
++	ret = gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	if (ret < 0)
++		return ret;
+ 	usleep_range(10000, 11000);
+-	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	ret = gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	if (ret < 0)
++		return ret;
+ 	usleep_range(5000, 6000);
+-	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	ret = gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	if (ret < 0)
++		return ret;
+ 	usleep_range(10000, 11000);
++
++	return 0;
++}
++
++/* Keep the existing reverse-order unwind and all mandatory delays.
++ * A failed release leaves the supply state unknown. Do not acquire
++ * another enable reference on a subsequent modeset in this instance.
++ */
++static void csot_xn242_release_rail(struct novatek *ctx, unsigned int idx)
++{
++	int ret = regulator_disable(ctx->supplies[idx].consumer);
++
++	if (ret < 0) {
++		ctx->xn242_fault = true;
++		dev_err(&ctx->dsi[0]->dev,
++			"XN242 rail %u disable failed (%d)\n", idx, ret);
++	}
+ }
+ 
+ static int csot_xn242_on(struct novatek *ctx)
+@@ -546,34 +574,47 @@
+ 	return 0;
+ 
+ err_vsp:
+-	regulator_disable(ctx->supplies[1].consumer);
++	csot_xn242_release_rail(ctx, 1);
+ 	usleep_range(10000, 11000);
+ err_vddio:
+ 	usleep_range(5000, 6000);
+-	regulator_disable(ctx->supplies[0].consumer);
++	csot_xn242_release_rail(ctx, 0);
+ 
+ 	return ret;
+ }
+ 
+ static void csot_xn242_power_off(struct novatek *ctx)
+ {
+-	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	int ret;
++
++	ctx->xn242_ready = false;
++	ret = gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	if (ret < 0) {
++		ctx->xn242_fault = true;
++		dev_err(&ctx->dsi[0]->dev,
++			"XN242 reset assertion failed (%d)\n", ret);
++	}
+ 	usleep_range(2000, 3000);
+ 
+-	regulator_disable(ctx->supplies[2].consumer);
++	csot_xn242_release_rail(ctx, 2);
+ 	usleep_range(8000, 9000);
+ 
+ 	/* 10 ms after OUTP, then the 5 ms the panel needs before vddio goes */
+-	regulator_disable(ctx->supplies[1].consumer);
++	csot_xn242_release_rail(ctx, 1);
+ 	usleep_range(15000, 16000);
+ 
+-	regulator_disable(ctx->supplies[0].consumer);
++	csot_xn242_release_rail(ctx, 0);
+ }
+ 
+ static int csot_xn242_prepare(struct drm_panel *panel)
+ {
+ 	struct novatek *ctx = to_novatek(panel);
+ 	int ret;
++
++	if (ctx->xn242_fault) {
++		dev_err(&ctx->dsi[0]->dev, "XN242 shutdown state uncertain\n");
++		return -EIO;
++	}
+ 
+ 	/*
+ 	 * Both links share this configuration. The host normally populates
+@@ -604,7 +645,12 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	csot_xn242_reset(ctx);
++	ret = csot_xn242_reset(ctx);
++	if (ret < 0) {
++		ctx->xn242_fault = true;
++		dev_err(&ctx->dsi[0]->dev, "XN242 reset failed (%d)\n", ret);
++		goto err;
++	}
+ 
+ 	/*
+ 	 * The stock sequence configures the panel's DSC decoder solely through
+@@ -617,12 +663,23 @@
+ 	if (ret < 0)
+ 		goto err;
+ 
++	ctx->xn242_ready = true;
+ 	return 0;
+ 
+ err:
+ 	csot_xn242_power_off(ctx);
+ 
+ 	return ret;
++}
++
++/* The DRM panel bridge invokes enable separately, even when preparation
++ * returned an error. Fail here before the panel core enables its backlight.
++ */
++static int csot_xn242_enable(struct drm_panel *panel)
++{
++	struct novatek *ctx = to_novatek(panel);
++
++	return ctx->xn242_ready && !ctx->xn242_fault ? 0 : -EIO;
+ }
+ 
+ static int csot_xn242_unprepare(struct drm_panel *panel)
+@@ -631,12 +688,19 @@
+ 	struct device *dev = &ctx->dsi[0]->dev;
+ 	int ret;
+ 
++	ctx->xn242_ready = false;
+ 	ret = csot_xn242_off(ctx);
+-	if (ret < 0)
+-		dev_err(dev, "failed to off panel: %d\n", ret);
++	if (ret < 0) {
++		ctx->xn242_fault = true;
++		dev_err(dev, "XN242 shutdown command failed (%d)\n", ret);
++	}
+ 
+ 	csot_xn242_power_off(ctx);
+ 
++	/* A negative return would keep panel->prepared set in the core
++	 * despite the reset and supply teardown. Clear it and retain the
++	 * fault locally to block an unsafe retry.
++	 */
+ 	return 0;
+ }
+ 
+@@ -669,6 +733,7 @@
+ 
+ static const struct drm_panel_funcs csot_xn242_panel_funcs = {
+ 	.prepare = csot_xn242_prepare,
++	.enable = csot_xn242_enable,
+ 	.unprepare = csot_xn242_unprepare,
+ 	.get_modes = novatek_get_modes,
+ };

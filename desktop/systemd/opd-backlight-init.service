@@ -1,0 +1,12 @@
+[Unit]
+Description=OPD2409 dual KTZ8868 display backlight initial brightness
+Before=gdm.service
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'grep -q opd2409 /proc/device-tree/compatible 2>/dev/null || exit 0; for i in $(seq 1 60); do if [ -w /sys/class/backlight/backlight/brightness ]; then cur=$(cat /sys/class/backlight/backlight/brightness 2>/dev/null || echo 0); [ "$cur" = "0" ] && echo 1200 > /sys/class/backlight/backlight/brightness; exit 0; fi; sleep 0.25; done; exit 0'
+
+[Install]
+WantedBy=graphical.target

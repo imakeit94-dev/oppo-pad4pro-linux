@@ -1,0 +1,213 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Assign OPD2409 WCN7860 Bluetooth controller a stable per-unit BDADDR before bluetoothd."""
+import argparse
+import hashlib
+import os
+import re
+import socket
+import struct
+import sys
+import time
+from pathlib import Path
+
+STATE_DIR = Path('/var/lib/opd2409')
+ADDRESS_FILE = STATE_DIR / 'bt-address'
+INDEX = 0
+AF_BLUETOOTH = 31
+BTPROTO_HCI = 1
+HCI_DEV_NONE = 0xffff
+HCI_CHANNEL_CONTROL = 3
+EV_CMD_COMPLETE = 0x0001
+EV_CMD_STATUS = 0x0002
+OP_READ_INDEX_LIST = 0x0003
+OP_READ_INFO = 0x0004
+OP_SET_POWERED = 0x0005
+OP_READ_UNCONF_INDEX_LIST = 0x0036
+OP_SET_PUBLIC_ADDRESS = 0x0039
+ADDRESS_RE = re.compile(r'^[0-9A-F]{2}(:[0-9A-F]{2}){5}$')
+
+
+def say(msg):
+    print(f'opd-bt-address: {msg}', file=sys.stderr, flush=True)
+
+
+class Failed(Exception):
+    pass
+
+
+def read_identifier():
+    for node in sorted(Path('/sys/class/block').glob('sd*/device/serial')):
+        try:
+            value = re.sub(r'[^0-9A-Za-z]', '', node.read_text())
+        except OSError:
+            continue
+        if len(value) >= 8:
+            return 'ufs-serial', value
+    for path, source, least in (
+        (Path('/sys/devices/soc0/serial_number'), 'soc-serial', 4),
+        (Path('/etc/machine-id'), 'machine-id', 8),
+    ):
+        try:
+            value = re.sub(r'[^0-9A-Za-z]', '', path.read_text())
+        except OSError:
+            continue
+        if len(value) >= least:
+            return source, value
+    raise Failed('no per-unit identifier available')
+
+
+def derive():
+    source, material = read_identifier()
+    seed = f'opd2409-bt-address v1\n{source}\n{material}\n'.encode()
+    digest = hashlib.sha256(seed).digest()[:6]
+    octets = [(digest[0] | 0x02) & 0xfe, *digest[1:]]
+    return source, ':'.join(f'{b:02X}' for b in octets)
+
+
+def usable(addr):
+    return bool(ADDRESS_RE.match(addr)) and addr not in ('00:00:00:00:00:00', 'FF:FF:FF:FF:FF:FF') and not (int(addr[:2], 16) & 1)
+
+
+def read_stored():
+    try:
+        for line in ADDRESS_FILE.read_text().splitlines():
+            line = re.sub(r'#.*', '', line).strip().upper()
+            if line:
+                return line
+    except OSError:
+        return None
+    return None
+
+
+def generate(force):
+    if ADDRESS_FILE.exists() and not force:
+        return
+    source, addr = derive()
+    if not usable(addr):
+        raise Failed(f'invalid derived BDADDR {addr}')
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = ADDRESS_FILE.with_suffix('.new')
+    tmp.write_text(addr + '\n')
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, ADDRESS_FILE)
+    say(f'derived {addr} from {source}')
+
+
+def pack_bdaddr(addr):
+    return bytes(int(p, 16) for p in reversed(addr.split(':')))
+
+
+def unpack_bdaddr(raw):
+    return ':'.join(f'{b:02X}' for b in reversed(raw[:6]))
+
+
+class Mgmt:
+    def __init__(self, timeout=10.0):
+        self.timeout = timeout
+        self.sock = socket.socket(AF_BLUETOOTH, socket.SOCK_RAW | socket.SOCK_CLOEXEC, BTPROTO_HCI)
+        self.sock.bind((HCI_DEV_NONE, HCI_CHANNEL_CONTROL))
+
+    def close(self):
+        self.sock.close()
+
+    def call(self, opcode, index=HCI_DEV_NONE, payload=b''):
+        self.sock.send(struct.pack('<HHH', opcode, index, len(payload)) + payload)
+        deadline = time.monotonic() + self.timeout
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise Failed(f'mgmt opcode 0x{opcode:04x} timed out')
+            self.sock.settimeout(rem)
+            try:
+                pkt = self.sock.recv(4096)
+            except (TimeoutError, socket.timeout):
+                continue
+            if len(pkt) < 6:
+                continue
+            ev, _idx, ln = struct.unpack('<HHH', pkt[:6])
+            body = pkt[6:6 + ln]
+            if ev not in (EV_CMD_COMPLETE, EV_CMD_STATUS) or len(body) < 3:
+                continue
+            rep, st = struct.unpack('<HB', body[:3])
+            if rep == opcode:
+                return st, body[3:]
+
+    def idx_list(self, op):
+        st, p = self.call(op)
+        if st != 0 or len(p) < 2:
+            return []
+        n, = struct.unpack('<H', p[:2])
+        return list(struct.unpack(f'<{n}H', p[2:2 + n * 2]))
+
+    def info(self, index):
+        st, p = self.call(OP_READ_INFO, index)
+        if st != 0 or len(p) < 17:
+            return None
+        settings, = struct.unpack('<I', p[13:17])
+        return unpack_bdaddr(p[:6]), bool(settings & 1)
+
+
+def apply_address(wait_sec):
+    addr = read_stored()
+    if not addr or not usable(addr):
+        raise Failed(f'missing or invalid {ADDRESS_FILE}')
+    mgmt = Mgmt()
+    try:
+        deadline = time.monotonic() + wait_sec
+        where = None
+        while time.monotonic() < deadline:
+            if INDEX in mgmt.idx_list(OP_READ_INDEX_LIST):
+                where = 'configured'
+                break
+            if INDEX in mgmt.idx_list(OP_READ_UNCONF_INDEX_LIST):
+                where = 'unconfigured'
+                break
+            time.sleep(0.25)
+        if where is None:
+            say(f'no hci{INDEX} after {wait_sec:g}s; skipping')
+            return
+        if where == 'configured':
+            cur = mgmt.info(INDEX)
+            say(f'hci{INDEX} already configured as {cur[0] if cur else "unknown"}')
+            return
+        st, _ = mgmt.call(OP_SET_PUBLIC_ADDRESS, INDEX, pack_bdaddr(addr))
+        if st != 0:
+            raise Failed(f'OP_SET_PUBLIC_ADDRESS failed status=0x{st:02x}')
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            if INDEX in mgmt.idx_list(OP_READ_INDEX_LIST):
+                cur = mgmt.info(INDEX)
+                if cur and cur[0] == addr:
+                    say(f'hci{INDEX} configured as {addr}')
+                    return
+            time.sleep(0.5)
+        raise Failed(f'hci{INDEX} did not return configured within {wait_sec:g}s')
+    finally:
+        mgmt.close()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument('--generate', action='store_true')
+    g.add_argument('--apply', action='store_true')
+    g.add_argument('--show', action='store_true')
+    ap.add_argument('--force', action='store_true')
+    ap.add_argument('--wait', type=float, default=15.0)
+    args = ap.parse_args()
+    try:
+        if args.generate:
+            generate(args.force)
+        elif args.show:
+            print(read_stored() or derive()[1])
+        else:
+            apply_address(args.wait)
+        return 0
+    except (Failed, OSError) as e:
+        say(str(e))
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

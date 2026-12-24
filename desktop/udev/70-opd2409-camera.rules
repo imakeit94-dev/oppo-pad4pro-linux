@@ -1,0 +1,5 @@
+# Grant desktop seat users (PipeWire / libcamera SoftISP / GNOME Snapshot)
+# access to /dev/udmabuf and /dev/dma_heap/* zero-copy buffers.
+SUBSYSTEM=="misc", KERNEL=="udmabuf", GROUP="video", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="render", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="dma_heap", KERNEL=="linux,cma", GROUP="video", MODE="0660", TAG+="uaccess"

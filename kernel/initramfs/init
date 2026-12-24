@@ -1,0 +1,173 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# D1 OPD2409 production switch_root initramfs for Ubuntu 26.04 + GNOME Desktop.
+#
+# Cmdline knobs:
+#   opd.root=PARTLABEL=linux_rootfs  (or /dev/vda in Mac VM)
+#   opd.rescue=1                     drop into USB CDC-ACM rescue shell (300s auto-reboot)
+#   opd.session=<sec>                optional bounded test timer on installed root
+#   opd.builder=1                    Mac VM rootfs-builder mode (mounts virtiofs buildin/buildout)
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /run /newroot /sources /result
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /run
+
+ROOT_SPEC="PARTLABEL=linux_rootfs"
+RESCUE=0
+BUILDER=0
+SESSION_SEC=""
+
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        opd.root=*) ROOT_SPEC=${arg#opd.root=} ;;
+        opd.rescue=1) RESCUE=1 ;;
+        opd.builder=1) BUILDER=1 ;;
+        opd.session=*) SESSION_SEC=${arg#opd.session=} ;;
+    esac
+done
+
+# Mode 1: Mac ARM64 Apple Virtualization.framework rootfs builder VM
+if [ "$BUILDER" = 1 ]; then
+    echo "OPD-D1-BUILDER: starting VM task" > /dev/console
+    mount -t virtiofs -o ro buildin /sources || { echo "BUILDER_EXIT=10"; poweroff -f; }
+    mount -t virtiofs buildout /result || { echo "BUILDER_EXIT=11"; poweroff -f; }
+    if [ -f /sources/builder_task.sh ]; then
+        /bin/sh /sources/builder_task.sh
+        rc=$?
+        echo "BUILDER_EXIT=$rc"
+    else
+        echo "BUILDER_EXIT=12"
+    fi
+    sync
+    poweroff -f
+    sleep 5
+    reboot -f
+    exit 0
+fi
+
+mark_sdam2() {
+    printf '%s' "$1" > /sys/kernel/opd_sdam2_stage 2>/dev/null || true
+}
+
+start_rescue_usb() {
+    echo "OPD-D1-RESCUE: $1" > /dev/console
+    mark_sdam2 "40"
+    if [ -e /sys/class/udc/a600000.usb ]; then
+        mkdir -p /sys/kernel/config
+        mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+        G=/sys/kernel/config/usb_gadget/opd_d1
+        mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/acm.GS0"
+        echo 0x1d6b > "$G/idVendor"
+        echo 0x0104 > "$G/idProduct"
+        echo 0x0100 > "$G/bcdDevice"
+        echo 0x0200 > "$G/bcdUSB"
+        echo "opd2409-d1-rescue" > "$G/strings/0x409/serialnumber"
+        echo "OPD2409 Mainline" > "$G/strings/0x409/manufacturer"
+        echo "OPD2409 D1 Rescue Shell" > "$G/strings/0x409/product"
+        echo "ACM rescue" > "$G/configs/c.1/strings/0x409/configuration"
+        echo 500 > "$G/configs/c.1/MaxPower"
+        ln -sf "$G/functions/acm.GS0" "$G/configs/c.1/acm.GS0"
+        echo "a600000.usb" > "$G/UDC"
+        mark_sdam2 "50"
+        ( sleep 300; [ -f /run/opd-keepalive ] || { mark_sdam2 "70"; sync; reboot -f; } ) &
+        while :; do
+            if [ -c /dev/ttyGS0 ]; then
+                setsid /bin/sh </dev/ttyGS0 >/dev/ttyGS0 2>&1
+            fi
+            sleep 1
+        done
+    else
+        echo "OPD-D1-RESCUE: no target UDC, rebooting in 5s" > /dev/console
+        sleep 5
+        reboot -f
+    fi
+}
+
+find_root_dev() {
+    case "$1" in
+        PARTLABEL=*)
+            want=${1#PARTLABEL=}
+            for u in /sys/class/block/*/uevent; do
+                [ -e "$u" ] || continue
+                if grep -qx "PARTNAME=$want" "$u"; then
+                    d=${u%/uevent}
+                    echo "/dev/${d##*/}"
+                    return 0
+                fi
+            done
+            return 1
+            ;;
+        /dev/*)
+            [ -b "$1" ] && { echo "$1"; return 0; }
+            return 1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+if [ "$RESCUE" = 1 ]; then
+    start_rescue_usb "requested via opd.rescue=1"
+fi
+
+# Wait up to 12 seconds for UFS / VirtIO root block device
+ROOT_DEV=""
+i=0
+while [ "$i" -lt 60 ]; do
+    ROOT_DEV=$(find_root_dev "$ROOT_SPEC" 2>/dev/null || true)
+    if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
+        break
+    fi
+    sleep 0.2
+    i=$((i + 1))
+done
+
+if [ -z "$ROOT_DEV" ] || [ ! -b "$ROOT_DEV" ]; then
+    start_rescue_usb "root device '$ROOT_SPEC' not found"
+fi
+
+echo "OPD-D1-INIT: mounting $ROOT_DEV -> /newroot" > /dev/console
+if ! mount -t ext4 -o rw,noatime "$ROOT_DEV" /newroot; then
+    start_rescue_usb "failed to mount ext4 $ROOT_DEV"
+fi
+
+if [ ! -x /newroot/sbin/init ] && [ ! -x /newroot/lib/systemd/systemd ]; then
+    umount /newroot 2>/dev/null || true
+    start_rescue_usb "no /sbin/init in $ROOT_DEV"
+fi
+
+# Optional bounded test session timer on installed root (e.g., opd.session=600)
+if [ -n "$SESSION_SEC" ]; then
+    mkdir -p /run/systemd/system/multi-user.target.wants
+    cat > /run/systemd/system/opd-session-guard.service <<EOF
+[Unit]
+Description=OPD2409 bounded desktop test session guard
+DefaultDependencies=no
+After=local-fs.target
+[Service]
+Type=simple
+ExecStart=/bin/sh -c 'sleep $SESSION_SEC; [ -f /run/opd-keepalive ] && exit 0; printf 70 > /sys/kernel/opd_sdam2_stage 2>/dev/null || true; sync; /sbin/reboot -f'
+[Install]
+WantedBy=multi-user.target
+EOF
+    ln -sf ../opd-session-guard.service /run/systemd/system/multi-user.target.wants/opd-session-guard.service
+fi
+
+mark_sdam2 "50"
+echo "OPD-D1-INIT: switching root to $ROOT_DEV (/sbin/init)" > /dev/console
+
+# Preserve initramfs safely beneath moved root (avoids firmware race during switch)
+mkdir -p /newroot/dev /newroot/proc /newroot/sys /newroot/run
+umount /dev/pts 2>/dev/null || true
+mount --move /run /newroot/run 2>/dev/null || umount /run 2>/dev/null || true
+mount --move /dev /newroot/dev 2>/dev/null || umount /dev 2>/dev/null || true
+mount --move /proc /newroot/proc 2>/dev/null || umount /proc 2>/dev/null || true
+mount --move /sys /newroot/sys 2>/dev/null || umount /sys 2>/dev/null || true
+cd /newroot || start_rescue_usb "cd /newroot failed"
+mount -o move . / || start_rescue_usb "mount -o move . / failed"
+exec chroot . /sbin/init

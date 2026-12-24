@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Ubuntu orange circular background -->
+    <path
+        android:fillColor="#E95420"
+        android:pathData="M54,8a46,46 0 1,0 0,92a46,46 0 1,0 0,-92z" />
+    <!-- Outer crisp white ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6.5"
+        android:pathData="M54,31a23,23 0 1,0 0,46a23,23 0 1,0 0,-46z" />
+    <!-- Three classic satellite dots -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#E95420"
+        android:strokeWidth="3"
+        android:pathData="M29,54a6.5,6.5 0 1,0 13,0a6.5,6.5 0 1,0 -13,0z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#E95420"
+        android:strokeWidth="3"
+        android:pathData="M62,33.5a6.5,6.5 0 1,0 13,0a6.5,6.5 0 1,0 -13,0z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#E95420"
+        android:strokeWidth="3"
+        android:pathData="M62,74.5a6.5,6.5 0 1,0 13,0a6.5,6.5 0 1,0 -13,0z" />
+</vector>

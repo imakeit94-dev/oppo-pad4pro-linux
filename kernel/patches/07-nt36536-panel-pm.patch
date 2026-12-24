@@ -1,0 +1,116 @@
+--- a/drivers/input/touchscreen/nt36536/nt36536.c
++++ b/drivers/input/touchscreen/nt36536/nt36536.c
+@@ -1392,7 +1392,7 @@
+ 	spin_lock_irqsave(&ts_core->lifecycle_lock, flags);
+ 	allowed = ts_core->is_panel_follower && ts_core->resources_ready &&
+ 		  ts_core->panel_on && !ts_core->stopping &&
+-		  !ts_core->touch_awake;
++		  !ts_core->panel_pm_blocked && !ts_core->touch_awake;
+ 	spin_unlock_irqrestore(&ts_core->lifecycle_lock, flags);
+ 
+ 	return allowed;
+@@ -2013,7 +2013,7 @@
+ *******************************************************/
+ static int32_t nvt_ts_resume(struct device *dev)
+ {
+-	bool hold_wake = ts->dev_pm_suspend;
++	bool hold_wake;
+ 	int ret;
+ 
+ 	if (READ_ONCE(ts->touch_awake)) {
+@@ -2024,6 +2024,8 @@
+ 		NVT_LOG("panel is not ready for touch resume\n");
+ 		return -EHOSTDOWN;
+ 	}
++
++	hold_wake = ts->dev_pm_suspend;
+ 
+ 	/* Keep every failure path quiescent before taking the SPI mutex. */
+ 	if (ts->irq_requested)
+@@ -2055,6 +2057,12 @@
+ 	 * panel reset.  Mirror that before the firmware download.
+ 	 */
+ 	msleep(500);
++
++	/* Unprepare may already be waiting for this worker to finish. */
++	if (ts->is_panel_follower && !nvt_panel_is_on(ts)) {
++		ret = -EHOSTDOWN;
++		goto resume_fail;
++	}
+ 
+ 	/*
+ 	 * The first prepare is the first time a follower may access the die;
+@@ -2069,6 +2077,11 @@
+ 			goto resume_fail;
+ 		}
+ 		ts->chip_identified = true;
++	}
++
++	if (ts->is_panel_follower && !nvt_panel_is_on(ts)) {
++		ret = -EHOSTDOWN;
++		goto resume_fail;
+ 	}
+ 
+ 	/*
+@@ -2103,6 +2116,11 @@
+ 		goto resume_fail;
+ 	}
+ 
++	if (ts->is_panel_follower && !nvt_panel_is_on(ts)) {
++		ret = -EHOSTDOWN;
++		goto resume_fail;
++	}
++
+ 	/* a pen scan failure is logged and does not stop touch */
+ 	nvt_restore_pen_scan();
+ 
+@@ -2152,6 +2170,17 @@
+ 
+ static int nvt_pm_suspend(struct device *dev)
+ {
++	unsigned long flags;
++
++	/* Finish an active transfer but reject work queued by a panel or
++	 * deferred probe after the flush. PM resume rechecks panel_on.
++	 */
++	if (ts->is_panel_follower) {
++		spin_lock_irqsave(&ts->lifecycle_lock, flags);
++		ts->panel_pm_blocked = true;
++		spin_unlock_irqrestore(&ts->lifecycle_lock, flags);
++	}
++
+ 	/* Finish firmware I/O before the SPI controller suspends. */
+ 	flush_work(&ts->resume_work);
+ 	if (READ_ONCE(ts->touch_awake) && !ts->db_wakeup)
+@@ -2169,12 +2198,20 @@
+ 
+ static int nvt_pm_resume(struct device *dev)
+ {
++	unsigned long flags;
++
+ 	if (device_may_wakeup(dev) && ts->db_wakeup) {
+ 		NVT_LOG("disable touch irq wake\n");
+ 		disable_irq_wake(ts->client->irq);
+ 	}
+ 	ts->dev_pm_suspend = false;
+ 	complete(&ts->dev_pm_suspend_completion);
++
++	if (ts->is_panel_follower) {
++		spin_lock_irqsave(&ts->lifecycle_lock, flags);
++		ts->panel_pm_blocked = false;
++		spin_unlock_irqrestore(&ts->lifecycle_lock, flags);
++	}
+ 
+ 	/* A panel that stayed prepared will not send another prepare callback. */
+ 	if (nvt_panel_resume_allowed(ts))
+--- a/drivers/input/touchscreen/nt36536/nt36536.h
++++ b/drivers/input/touchscreen/nt36536/nt36536.h
+@@ -134,6 +134,8 @@
+ 	bool panel_follower_registered;
+ 	bool resources_ready;
+ 	bool stopping;
++	/* Protected by lifecycle_lock. Block new follower work until PM resume. */
++	bool panel_pm_blocked;
+ 	bool touch_awake;
+ 	/* chip id and memory map read; a follower does it on first prepare */
+ 	bool chip_identified;

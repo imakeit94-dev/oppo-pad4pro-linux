@@ -1,0 +1,44 @@
+--- a/drivers/input/touchscreen/nt36536/nt36536.c
++++ b/drivers/input/touchscreen/nt36536/nt36536.c
+@@ -1004,6 +1004,16 @@
+ 	input_sync(ts->input_dev);
+ 
+ 	if (ts->pen_support && ts->pen_input_dev_enable && !(ts->pen_is_charge)) {
++		const uint8_t *pen = point_data + POINT_DATA_LEN + 1;
++
++		/* This block has its own checksum, independent of the fingers. */
++		if (pen[PEN_DATA_LEN - 1] !=
++		    nvt_report_checksum(pen, PEN_DATA_LEN - 1)) {
++			/* A lost pen-up must not leave a drag active. */
++			release_pen_event();
++			goto XFER_ERROR;
++		}
++
+ 		// parse and handle pen report
+ 		pen_format_id = point_data[66];
+ 		if (pen_format_id != 0xFF) {
+@@ -1016,9 +1026,13 @@
+ 				pen_pressure = (uint32_t)(point_data[71] << 8) + (uint32_t)(point_data[72]);
+ 				pen_pressure = min(pen_pressure,
+ 						   ts->variant->pen_pressure_max);
+-				pen_tilt_x = (int32_t)point_data[73];
+-				pen_tilt_y = (int32_t)point_data[74];
++				pen_tilt_x = clamp_t(int, (int8_t)point_data[73],
++						     PEN_TILT_MIN, PEN_TILT_MAX);
++				pen_tilt_y = clamp_t(int, (int8_t)point_data[74],
++						     PEN_TILT_MIN, PEN_TILT_MAX);
+ 				pen_distance = (uint32_t)(point_data[75] << 8) + (uint32_t)(point_data[76]);
++				pen_distance = min_t(uint32_t, pen_distance,
++						     PEN_DISTANCE_MAX);
+ 				pen_btn1 = (uint32_t)(point_data[77] & 0x01);
+ 				pen_btn2 = (uint32_t)((point_data[77] >> 1) & 0x01);
+ 
+@@ -2231,7 +2245,7 @@
+  */
+ static const struct nvt_ts_variant nt36536_variant = {
+ 	.pen_coord_scale = 10,
+-	.pen_pressure_max = 16384,
++	.pen_pressure_max = 16383, /* 16384 levels, including zero */
+ };
+ 
+ static const struct spi_device_id nvt_ts_id[] = {

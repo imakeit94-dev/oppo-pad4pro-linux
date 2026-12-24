@@ -1,0 +1,168 @@
+--- a/drivers/video/backlight/led_bl.c
++++ b/drivers/video/backlight/led_bl.c
+@@ -17,12 +17,132 @@
+ 	struct backlight_device	*bl_dev;
+ 	struct led_classdev	**leds;
+ 	bool			enabled;
++	bool			opd2409;
++	bool			release_failed;
+ 	int			nb_leds;
+ 	unsigned int		*levels;
+ 	unsigned int		default_brightness;
+ 	unsigned int		max_brightness;
+ };
+ 
++/* Local OPD2409 diagnostic. Keep the generic asynchronous path for all
++ * other boards. The fixed tree supplies two independent KTZ8868 LEDs.
++ */
++static int led_bl_opd2409_select(struct led_bl_data *priv)
++{
++	struct device_node *node;
++	struct led_classdev *led;
++	bool match;
++	int i;
++
++	if (!of_machine_is_compatible("oppo,opd2409"))
++		return 0;
++
++	node = of_find_node_by_path("/backlight");
++	match = node && node == priv->dev->of_node;
++	of_node_put(node);
++	if (!match)
++		return 0;
++
++	if (priv->nb_leds != 2 || priv->leds[0] == priv->leds[1] ||
++	    priv->levels || priv->max_brightness != 2047 ||
++	    priv->default_brightness)
++		return -EINVAL;
++
++	for (i = 0; i < 2; i++) {
++		led = priv->leds[i];
++		if (!led || !led->dev || !led->dev->parent ||
++		    !of_device_is_compatible(led->dev->parent->of_node,
++					     "kinetic,ktz8868") ||
++		    led->max_brightness != 2047 || !led->brightness_set_blocking)
++			return -EINVAL;
++	}
++
++	if (priv->leds[0]->dev->parent == priv->leds[1]->dev->parent)
++		return -EINVAL;
++
++	priv->opd2409 = true;
++	return 0;
++}
++
++static int led_bl_opd2409_write(struct led_classdev *led, unsigned int value)
++{
++	int ret;
++
++	if (READ_ONCE(led->flags) & LED_UNREGISTERING)
++		return -ENODEV;
++
++	/* The synchronous API can just update the cached brightness during
++	 * suspend. Allow a zero cache update but never count that as I/O.
++	 */
++	if (READ_ONCE(led->flags) & LED_SUSPENDED) {
++		if (!value)
++			led_set_brightness_sync(led, LED_OFF);
++		return -EAGAIN;
++	}
++
++	ret = led_set_brightness_sync(led, value);
++	if (!ret && (READ_ONCE(led->flags) & LED_SUSPENDED))
++		return -EAGAIN;
++
++	return ret;
++}
++
++static int led_bl_opd2409_update(struct led_bl_data *priv, int level)
++{
++	int i, ret, first = 0, cleanup = 0;
++
++	if (level < 0 || level > 2047)
++		return -EINVAL;
++
++	/* These LED nodes are dedicated to the backlight. Drain any queued
++	 * PM work before direct calls. The backlight core serializes updates.
++	 */
++	for (i = 0; i < 2; i++)
++		flush_work(&priv->leds[i]->set_brightness_work);
++
++	if (!level && !priv->enabled && !priv->release_failed &&
++	    !priv->leds[0]->brightness && !priv->leds[1]->brightness)
++		return 0;
++
++	if (level) {
++		if (priv->release_failed)
++			return -EIO;
++
++		for (i = 0; i < 2; i++) {
++			if (READ_ONCE(priv->leds[i]->flags) & LED_SUSPENDED) {
++				first = -EAGAIN;
++				goto dark;
++			}
++		}
++
++		for (i = 0; i < 2; i++) {
++			first = led_bl_opd2409_write(priv->leds[i], level);
++			if (first)
++				goto dark;
++		}
++		priv->enabled = true;
++		return 0;
++	}
++
++dark:
++	/* Always request both sides off. Preserve the first error, and
++	 * require a successful explicit zero before retrying a failed off.
++	 */
++	for (i = 0; i < 2; i++) {
++		ret = led_bl_opd2409_write(priv->leds[i], LED_OFF);
++		if (ret && !cleanup)
++			cleanup = ret;
++	}
++	priv->enabled = false;
++	priv->release_failed = !!cleanup;
++	if (cleanup)
++		dev_err(priv->dev, "OPD2409 backlight release uncertain (%d)\n",
++			cleanup);
++
++	return first ? first : cleanup;
++}
++
+ static void led_bl_set_brightness(struct led_bl_data *priv, int level)
+ {
+ 	int i;
+@@ -56,6 +176,9 @@
+ {
+ 	struct led_bl_data *priv = bl_get_data(bl);
+ 	int brightness = backlight_get_brightness(bl);
++
++	if (priv->opd2409)
++		return led_bl_opd2409_update(priv, brightness);
+ 
+ 	if (brightness > 0)
+ 		led_bl_set_brightness(priv, brightness);
+@@ -195,6 +318,10 @@
+ 		return ret;
+ 	}
+ 
++	ret = led_bl_opd2409_select(priv);
++	if (ret)
++		return ret;
++
+ 	memset(&props, 0, sizeof(struct backlight_properties));
+ 	props.type = BACKLIGHT_RAW;
+ 	props.max_brightness = priv->max_brightness;
+@@ -240,7 +367,10 @@
+ 
+ 	backlight_device_unregister(bl);
+ 
+-	led_bl_power_off(priv);
++	if (priv->opd2409)
++		led_bl_opd2409_update(priv, 0);
++	else
++		led_bl_power_off(priv);
+ 	for (i = 0; i < priv->nb_leds; i++) {
+ 		mutex_lock(&priv->leds[i]->led_access);
+ 		led_sysfs_enable(priv->leds[i]);

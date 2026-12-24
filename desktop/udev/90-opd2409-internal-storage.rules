@@ -1,0 +1,9 @@
+# Hide Android UFS partitions (sda1..sda15, sdb..sdf) from GNOME Files / UDisks
+# while keeping standard Linux filesystem partitions visible.
+ACTION=="remove", GOTO="opd2409_internal_storage_end"
+SUBSYSTEM!="block", GOTO="opd2409_internal_storage_end"
+KERNEL!="sd*", GOTO="opd2409_internal_storage_end"
+ENV{DEVTYPE}!="partition", GOTO="opd2409_internal_storage_end"
+ENV{ID_PART_ENTRY_TYPE}=="0fc63daf-8483-4772-8e79-3d69d8477de4", GOTO="opd2409_internal_storage_end"
+SUBSYSTEMS=="platform", DRIVERS=="ufshcd-qcom", ENV{UDISKS_IGNORE}="1"
+LABEL="opd2409_internal_storage_end"

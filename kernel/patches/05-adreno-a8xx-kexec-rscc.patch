@@ -1,0 +1,55 @@
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -1338,6 +1338,7 @@
+ 	struct msm_gpu *gpu = &adreno_gpu->base;
+ 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
+ 	int status, ret;
++	bool first_boot = !test_bit(GMU_STATUS_SECURE_INIT, &gmu->status);
+ 
+ 	if (WARN(!gmu->initialized, "The GMU is not set up yet\n"))
+ 		return -EINVAL;
+@@ -1376,7 +1377,32 @@
+ 	enable_irq(gmu->gmu_irq);
+ 
+ 	/* Check to see if we are doing a cold or warm boot */
+-	if (adreno_is_a7xx(adreno_gpu) || adreno_is_a8xx(adreno_gpu)) {
++	if (first_boot && adreno_is_a8xx(adreno_gpu)) {
++		u32 rsc_st = gmu_read_rscc(gmu, REG_A6XX_GPU_RSCC_RSC_STATUS0_DRV0);
++		u32 seq_busy = gmu_read_rscc(gmu, REG_A6XX_RSCC_SEQ_BUSY_DRV0);
++		u32 tcm_ret = a6xx_cx_misc_read(a6xx_gpu, REG_A7XX_CX_MISC_TCM_RET_CNTL);
++		bool gx_on = adreno_gpu->funcs->gx_is_on(adreno_gpu);
++		u32 rsc_bit = (adreno_is_a840(adreno_gpu) ||
++			       adreno_is_a850_family(adreno_gpu)) ?
++			       BIT(30) : BIT(16);
++
++		dev_info(gmu->dev,
++			 "a8xx first-boot precheck: rscc_status0=0x%x seq_busy=0x%x gx_on=%d tcm_ret=%u\n",
++			 rsc_st, seq_busy, gx_on, tcm_ret);
++		if (gx_on)
++			a6xx_gmu_gxpd_put(gmu);
++		/* Halt any prior GMU CM3 execution (e.g. across kexec) before reloading firmware */
++		gmu_write(gmu, REG_A6XX_GMU_CM3_SYSRESET, 1);
++		if (rsc_st & rsc_bit) {
++			dev_info(gmu->dev,
++				 "a8xx first-boot: GPU RSCC in PDC sleep (0x%x), waking via RPMh start\n",
++				 rsc_st);
++			set_bit(GMU_STATUS_PDC_SLEEP, &gmu->status);
++		}
++		if (tcm_ret)
++			a6xx_cx_misc_write(a6xx_gpu, REG_A7XX_CX_MISC_TCM_RET_CNTL, 0);
++		status = GMU_COLD_BOOT;
++	} else if (adreno_is_a7xx(adreno_gpu) || adreno_is_a8xx(adreno_gpu)) {
+ 		status = a6xx_cx_misc_read(a6xx_gpu, REG_A7XX_CX_MISC_TCM_RET_CNTL) == 1 ?
+ 			GMU_WARM_BOOT : GMU_COLD_BOOT;
+ 	} else if (gmu->legacy) {
+@@ -2539,6 +2565,10 @@
+ 	 * crash
+ 	 */
+ 	gmu->gxpd = dev_pm_domain_attach_by_name(gmu->dev, "gx");
++	if (PTR_ERR(gmu->gxpd) == -EPROBE_DEFER) {
++		ret = -EPROBE_DEFER;
++		goto detach_gxpd;
++	}
+ 
+ 	/* Get the power levels for the GMU and GPU */
+ 	a6xx_gmu_pwrlevels_probe(gmu);

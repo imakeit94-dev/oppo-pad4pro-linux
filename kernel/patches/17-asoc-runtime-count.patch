@@ -1,0 +1,16 @@
+Subject: [P09] ASoC: initialize the number of attached runtime components
+Upstream: https://github.com/torvalds/linux/commit/d00ba321499c0050872d70c41d86069f1d52c248
+Original fix by Emanuele Ghidoli. Minimal backport for the e8702034 tree.
+License: GPL-2.0-only
+
+--- a/sound/soc/soc-core.c
++++ b/sound/soc/soc-core.c
+@@ -387,6 +387,8 @@
+ 		device_unregister(dev);
+ 		return NULL;
+ 	}
++	/* This field counts populated entries, not the allocated capacity. */
++	rtd->num_components = 0;
+ 
+ 	rtd->dev = dev;
+ 	INIT_LIST_HEAD(&rtd->list);
