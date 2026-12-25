@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""
+OPD2409 4-way Auto-Rotation daemon for GNOME 50 / Mutter + erhai-sensors.
+Bridges net.hadess.SensorProxy -> org.gnome.Mutter.DisplayConfig, respecting
+org.gnome.settings-daemon.peripherals.touchscreen orientation-lock and safely
+re-claiming the accelerometer across suspend/resume (erhai-sensors-sleep).
+"""
+import logging
+import signal
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+try:
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix
+    _signal_add = GLibUnix.signal_add
+except Exception:
+    _signal_add = GLib.unix_signal_add
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="opd2409-autorotate: %(message)s",
+)
+log = logging.getLogger("opd2409-autorotate")
+
+ORIENT_TO_TRANSFORM = {
+    "normal": 0,
+    "left-up": 1,
+    "bottom-up": 2,
+    "right-up": 3,
+}
+
+
+class AutoRotateDaemon:
+    def __init__(self, loop: GLib.MainLoop):
+        self.loop = loop
+        self.sysbus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.sesbus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.settings = Gio.Settings.new(
+            "org.gnome.settings-daemon.peripherals.touchscreen"
+        )
+        self.proxy = None
+        self.claimed = False
+        self.pending_timer = 0
+        self.pending_orient = None
+
+        self.settings.connect("changed::orientation-lock", self._on_lock_changed)
+
+        self.watch_id = Gio.bus_watch_name_on_connection(
+            self.sysbus,
+            "net.hadess.SensorProxy",
+            Gio.BusNameWatcherFlags.NONE,
+            self._on_sp_appeared,
+            self._on_sp_vanished,
+        )
+        log.info(
+            "started (orientation-lock=%s)",
+            self.settings.get_boolean("orientation-lock"),
+        )
+
+    def _is_locked(self) -> bool:
+        return bool(self.settings.get_boolean("orientation-lock"))
+
+    def _on_lock_changed(self, _settings, _key):
+        locked = self._is_locked()
+        log.info("orientation-lock changed -> %s", locked)
+        self._sync_claim()
+
+    def _on_sp_appeared(self, _conn, _name, _owner):
+        log.info("net.hadess.SensorProxy appeared")
+        try:
+            self.proxy = Gio.DBusProxy.new_sync(
+                self.sysbus,
+                Gio.DBusProxyFlags.NONE,
+                None,
+                "net.hadess.SensorProxy",
+                "/net/hadess/SensorProxy",
+                "net.hadess.SensorProxy",
+                None,
+            )
+            self.proxy.connect("g-properties-changed", self._on_sp_props_changed)
+            self.claimed = False
+            self._sync_claim()
+        except Exception as exc:
+            log.warning("failed to bind SensorProxy: %s", exc)
+            self.proxy = None
+
+    def _on_sp_vanished(self, _conn, _name):
+        log.info("net.hadess.SensorProxy vanished (e.g. suspend pause)")
+        self.proxy = None
+        self.claimed = False
+        self._cancel_pending()
+
+    def _has_accel(self) -> bool:
+        if not self.proxy:
+            return False
+        v = self.proxy.get_cached_property("HasAccelerometer")
+        return bool(v and v.unpack())
+
+    def _get_orient(self) -> str:
+        if not self.proxy:
+            return "undefined"
+        v = self.proxy.get_cached_property("AccelerometerOrientation")
+        return str(v.unpack()) if v else "undefined"
+
+    def _sync_claim(self):
+        if not self.proxy:
+            return
+        locked = self._is_locked()
+        has_accel = self._has_accel()
+
+        if locked or not has_accel:
+            self._cancel_pending()
+            if self.claimed:
+                try:
+                    self.proxy.call_sync(
+                        "ReleaseAccelerometer",
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        -1,
+                        None,
+                    )
+                    log.info("released accelerometer")
+                except Exception as exc:
+                    log.warning("ReleaseAccelerometer failed: %s", exc)
+                self.claimed = False
+            return
+
+        if not self.claimed:
+            try:
+                self.proxy.call_sync(
+                    "ClaimAccelerometer",
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    -1,
+                    None,
+                )
+                self.claimed = True
+                log.info("claimed accelerometer")
+            except Exception as exc:
+                log.warning("ClaimAccelerometer failed: %s", exc)
+                return
+
+        orient = self._get_orient()
+        if orient in ORIENT_TO_TRANSFORM:
+            self._schedule_orient(orient, delay_ms=100)
+
+    def _on_sp_props_changed(self, _proxy, changed, _invalidated):
+        props = changed.unpack()
+        if "HasAccelerometer" in props:
+            log.info("HasAccelerometer -> %s", props["HasAccelerometer"])
+            self._sync_claim()
+        if "AccelerometerOrientation" in props and not self._is_locked():
+            orient = str(props["AccelerometerOrientation"])
+            log.info("AccelerometerOrientation -> %s", orient)
+            if orient in ORIENT_TO_TRANSFORM:
+                self._schedule_orient(orient, delay_ms=220)
+
+    def _cancel_pending(self):
+        if self.pending_timer:
+            GLib.source_remove(self.pending_timer)
+            self.pending_timer = 0
+        self.pending_orient = None
+
+    def _schedule_orient(self, orient: str, delay_ms: int = 220):
+        self._cancel_pending()
+        self.pending_orient = orient
+        self.pending_timer = GLib.timeout_add(delay_ms, self._apply_pending)
+
+    def _apply_pending(self):
+        self.pending_timer = 0
+        orient = self.pending_orient
+        self.pending_orient = None
+        if not orient or self._is_locked():
+            return False
+        target = ORIENT_TO_TRANSFORM.get(orient)
+        if target is None:
+            return False
+        self._apply_transform(target, orient)
+        return False
+
+    def _apply_transform(self, target_transform: int, orient_name: str):
+        try:
+            state = self.sesbus.call_sync(
+                "org.gnome.Mutter.DisplayConfig",
+                "/org/gnome/Mutter/DisplayConfig",
+                "org.gnome.Mutter.DisplayConfig",
+                "GetCurrentState",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                -1,
+                None,
+            )
+            serial, monitors, logical_monitors, _props = state.unpack()
+        except Exception as exc:
+            log.warning("GetCurrentState failed: %s", exc)
+            return
+
+        # Only auto-rotate when a single built-in panel is active
+        if len(logical_monitors) != 1:
+            log.info("skipping rotate (%d logical monitors active)", len(logical_monitors))
+            return
+
+        lm = logical_monitors[0]
+        x, y, scale, curr_transform, primary, lm_mons, _lm_props = lm
+        if curr_transform == target_transform:
+            return
+
+        mon_configs = []
+        is_builtin = False
+        for conn, _vendor, _prod, _ser in lm_mons:
+            cur_mode = None
+            for (m_conn, _mv, _mp, _ms), modes, m_props in monitors:
+                if m_conn == conn:
+                    if m_props.get("is-builtin", False):
+                        is_builtin = True
+                    for mode_id, _w, _h, _r, _ps, _ss, mode_props in modes:
+                        if mode_props.get("is-current", False):
+                            cur_mode = mode_id
+                            break
+            if not cur_mode:
+                log.warning("could not find active mode for %s", conn)
+                return
+            mon_configs.append((conn, cur_mode, {}))
+
+        if not is_builtin:
+            return
+
+        payload = GLib.Variant(
+            "(uua(iiduba(ssa{sv}))a{sv})",
+            (
+                serial,
+                1,  # 1 = temporary (no Keep/Revert dialog)
+                [(x, y, float(scale), target_transform, bool(primary), mon_configs)],
+                {},
+            ),
+        )
+        try:
+            self.sesbus.call_sync(
+                "org.gnome.Mutter.DisplayConfig",
+                "/org/gnome/Mutter/DisplayConfig",
+                "org.gnome.Mutter.DisplayConfig",
+                "ApplyMonitorsConfig",
+                payload,
+                None,
+                Gio.DBusCallFlags.NONE,
+                -1,
+                None,
+            )
+            log.info("rotated %s -> %s (transform=%d)", mon_configs[0][0], orient_name, target_transform)
+        except Exception as exc:
+            log.warning("ApplyMonitorsConfig failed: %s", exc)
+
+
+def main():
+    loop = GLib.MainLoop()
+    AutoRotateDaemon(loop)
+    _signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, loop.quit)
+    _signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, loop.quit)
+    loop.run()
+
+
+if __name__ == "__main__":
+    main()

@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/00cc976b-f391-44bf-8361-2baf1e8bddab
 | :--- | :--- | :---: | :--- |
 | **启动方式** | ColorOS 侧 GKI 6.6 Kexec LKM | ✅ 已实机验证 | 零闪存改写 Android 启动链，Ubuntu 点「重启」干净回 ColorOS |
 | **一键切换** | ColorOS 原生 App「切换 Ubuntu」+ 快捷磁贴 | ✅ 已实机验证 | 零权限轻量化 APK（17 KiB），支持无限时日常模式与 10 分钟安全体验模式 |
-| **CPU / 内存** | SM8750P 8 核 + 16 GB LPDDR5X | ✅ 已实机验证 | 8 核 SMP 全开；动态 Stage-2 安全内存回收器实测 **6.65 GiB 可用 RAM + 3.32 GiB zram**（0 次 Stage-2 异常） |
+| **CPU / 内存** | SM8750P 8 核 + 16 GB LPDDR5X | ✅ 已实机验证 | 8 核 SMP 全开；**v1.1 主动页迁移 Stage-2 安全内存回收器**实测 **9.40 GiB 可用物理 RAM + 4.70 GiB zram**（共 14.1 GiB 有效内存，`9,932 MiB` 收割，0 次 Stage-2 异常） |
 | **存储** | UFS 4.0（512 GB） | ✅ 已实机验证 | 独立 `PARTLABEL=linux_rootfs`（ext4）分区，udev 自动隐藏 Android 分区防误操作 |
 | **显示** | 13.2" 3392×2400 @ 120Hz CSOT XN242 DSI + 双 KTZ8868 背光 | ✅ 已实机验证 | 120Hz 流畅显示，支持亮度平滑调节与开机默认背光初始化 |
 | **GPU** | Adreno 830 v2（Mesa 26.2.6 + MSM DRM） | ✅ 已实机验证 | OpenGL ES 3.2 / Vulkan 硬件加速；`retire_poll_ms=1` 消除帧同步卡顿（`glFinish` p50 `~1.18 ms`） |
@@ -31,6 +31,8 @@ https://github.com/user-attachments/assets/00cc976b-f391-44bf-8361-2baf1e8bddab
 | **前后双摄** | 后置 13MP `SC1300CS`（+ `CN3927` 马达）+ 前置 8MP `SC820CS` | ✅ 已实机验证 | 解决 ColorOS `gpi_dma2` GPII 1 占用冲突；libcamera 0.7 + Adreno 830 GPU SoftISP **双摄 30 FPS**，GNOME 相机直出 |
 | **无线网络与蓝牙** | Qualcomm WCN7860 Wi-Fi 7 & Bluetooth | ✅ 已实机验证 | 自动注入 GICR LPI `/memreserve/`；持久化 MAC/BDADDR，Wi-Fi 7 与蓝牙稳定工作 |
 | **电池与充电** | ADSP `pmic-glink` + `qcom_battmgr` + PMK8550 RTC | ✅ 已实机验证 | 电量/充电状态可读，系统 RTC 正常 |
+| **传感器与 4 向自动旋转** | ADSP SSC（`bmi3x0` 加速度/陀螺仪 + `stk37600` 环境光 + `mxg4300` 磁力计） | ✅ 已实机验证 | **4 向自动旋转**（实测精准 `ACCEL_MOUNT_MATRIX` + 顶栏一键图标 & 控制中心磁贴 + 休眠唤醒 200ms 自动恢复）+ 自动亮度 |
+| **磁吸合盖休眠** | `gpio-keys` Hall 霍尔传感器（`SW_LID`） | ✅ 已实机验证 | 磁吸保护套合盖自动休眠（同步暂停 ADSP 传感器流防耗电）、开盖自动唤醒 |
 
 ---
 
@@ -63,6 +65,7 @@ oppo-pad4pro-linux/
 │   ├── audio/                 # 6× AW88261 + WCD939x 双麦 + HDMI 的 UCM2 / PipeWire / WirePlumber 配置
 │   ├── camera/                # libcamera SoftISP 调优（sc1300cs / sc820cs）与一键部署脚本
 │   ├── osk/                   # 全宽平板虚拟键盘 + GNOME 50 顶栏开关扩展 + Chrome Wayland IME 配置
+│   ├── sensors/               # ADSP 传感器套件配置 + 4 向自动旋转守护服务 + 顶栏/控制中心一键开关扩展
 │   ├── udev/ & libinput/      # 相机 buffer 权限、隐藏 Android UFS 分区、Pogo 键盘/Esc 映射
 │   ├── network/               # WCN7860 Wi-Fi/BT 地址持久化 + USB-C NCM/ACM 救援脚本
 │   └── systemd/               # 背光初始化、蓝牙地址、zram zstd、电源键行为服务配置

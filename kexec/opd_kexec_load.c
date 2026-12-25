@@ -315,11 +315,11 @@ static int fdt_replace_memory_reg(uint8_t **dtb_p, size_t *len_p,
 	return (int)count;
 }
 
-static void read_meminfo_mb(uint64_t *out_total_mb, uint64_t *out_free_mb)
+static void read_meminfo_mb(uint64_t *out_total_mb, uint64_t *out_free_mb, uint64_t *out_avail_mb)
 {
 	FILE *f = fopen("/proc/meminfo", "r");
 	char line[128];
-	uint64_t total_kb = 0, free_kb = 0;
+	uint64_t total_kb = 0, free_kb = 0, avail_kb = 0;
 
 	if (f) {
 		while (fgets(line, sizeof(line), f)) {
@@ -328,11 +328,14 @@ static void read_meminfo_mb(uint64_t *out_total_mb, uint64_t *out_free_mb)
 				total_kb = (uint64_t)v;
 			else if (sscanf(line, "MemFree: %llu kB", &v) == 1)
 				free_kb = (uint64_t)v;
+			else if (sscanf(line, "MemAvailable: %llu kB", &v) == 1)
+				avail_kb = (uint64_t)v;
 		}
 		fclose(f);
 	}
 	*out_total_mb = total_kb / 1024ULL;
 	*out_free_mb = free_kb / 1024ULL;
+	*out_avail_mb = avail_kb ? (avail_kb / 1024ULL) : *out_free_mb;
 }
 
 /*
@@ -789,26 +792,27 @@ int main(int argc, char **argv)
 
 	if (harvest_ram) {
 		struct opd_kexec_harvest_req hreq;
-		uint64_t total_mb = 0, free_mb = 0, headroom_mb;
+		uint64_t total_mb = 0, free_mb = 0, avail_mb = 0, budget_mb = 0, headroom_mb;
 
 		memset(&hreq, 0, sizeof(hreq));
 		hreq.vm_mode = vm_mode;
 		hreq.allowed_bank_count = fdt_extract_clean_mem_banks(
 			dtb, dtb_len, hreq.allowed_banks, OPD_KEXEC_MAX_MEM_BANKS);
-		read_meminfo_mb(&total_mb, &free_mb);
-		headroom_mb = (vm_mode || total_mb < 2048ULL) ? 256ULL : 1024ULL;
-		if (free_mb > headroom_mb + 64ULL)
-			hreq.max_blocks = (uint32_t)((free_mb - headroom_mb) / 4ULL);
+		read_meminfo_mb(&total_mb, &free_mb, &avail_mb);
+		budget_mb = avail_mb > free_mb ? avail_mb : free_mb;
+		headroom_mb = (vm_mode || total_mb < 2048ULL) ? 256ULL : 640ULL;
+		if (budget_mb > headroom_mb + 64ULL)
+			hreq.max_blocks = (uint32_t)((budget_mb - headroom_mb) / 4ULL);
 		else
 			hreq.max_blocks = 128U;
 		if (hreq.max_blocks > OPD_KEXEC_MAX_HARVEST_BLOCKS)
 			hreq.max_blocks = OPD_KEXEC_MAX_HARVEST_BLOCKS;
 		hreq.min_low4g_blocks = (vm_mode || total_mb < 2048ULL) ? 32U : 120U;
 
-		printf("OPD-KEXEC-LOAD: harvesting Stage-2-safe RAM (MemTotal=%lluMiB MemFree=%lluMiB headroom=%lluMiB cap=%u*4M low4g_target=%u*4M allowed_banks=%u)\n",
+		printf("OPD-KEXEC-LOAD: harvesting Stage-2-safe RAM (MemTotal=%lluMiB MemFree=%lluMiB MemAvail=%lluMiB headroom=%lluMiB cap=%u*4M low4g_target=%u*4M allowed_banks=%u)\n",
 		       (unsigned long long)total_mb, (unsigned long long)free_mb,
-		       (unsigned long long)headroom_mb, hreq.max_blocks,
-		       hreq.min_low4g_blocks, hreq.allowed_bank_count);
+		       (unsigned long long)avail_mb, (unsigned long long)headroom_mb,
+		       hreq.max_blocks, hreq.min_low4g_blocks, hreq.allowed_bank_count);
 		fflush(stdout);
 
 		if (ioctl(fd, OPD_KEXEC_IOC_HARVEST_RAM, &hreq) != 0) {

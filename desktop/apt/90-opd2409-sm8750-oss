@@ -2,6 +2,6 @@ Package: *
 Pin: release o=onepluspad-2pro-mainline
 Pin-Priority: -1
 
-Package: libgbm1 libegl-mesa0 libglx-mesa0 libgl1-mesa-dri mesa-libgallium mesa-vulkan-drivers mesa-va-drivers mesa-vdpau-drivers libmutter-18-0 gir1.2-mutter-18 mutter-common mutter-common-bin gnome-shell gnome-shell-common gnome-shell-extension-prefs gnome-settings-daemon gnome-settings-daemon-common gnome-control-center gnome-control-center-data ibus ibus-data ibus-gtk ibus-gtk3 ibus-gtk4 libibus-1.0-5 gir1.2-ibus-1.0 python3-ibus-1.0
+Package: libgbm1 libegl-mesa0 libglx-mesa0 libgl1-mesa-dri mesa-libgallium mesa-vulkan-drivers mesa-va-drivers mesa-vdpau-drivers libmutter-18-0 gir1.2-mutter-18 mutter-common mutter-common-bin gnome-shell gnome-shell-common gnome-shell-extension-prefs gnome-settings-daemon gnome-settings-daemon-common gnome-control-center gnome-control-center-data ibus ibus-data ibus-gtk ibus-gtk3 ibus-gtk4 libibus-1.0-5 gir1.2-ibus-1.0 python3-ibus-1.0 erhai-sensors
 Pin: release o=onepluspad-2pro-mainline
 Pin-Priority: 1001

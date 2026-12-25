@@ -1,0 +1,6 @@
+{
+  "uuid": "autorotate-toggle@opd2409",
+  "name": "OPD2409 Auto-Rotate Toggle",
+  "description": "One-tap top-bar and Quick Settings toggle for 4-way auto-rotation on OPPO Pad 4 Pro",
+  "shell-version": ["48", "49", "50"]
+}

@@ -75,6 +75,9 @@ fi
 # / Gunyah Stage-2 holes!), rewrites DTB /memory/reg, and stages Image & DTB < 4 GiB.
 sync
 if [ "$HARVEST_RAM" = 1 ]; then
+    # Gracefully release idle ColorOS background apps before harvesting RAM (zero flash writes)
+    am kill-all >/dev/null 2>&1 || true
+    sleep 0.3
     echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
     echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
     exec "$LOADER" --img "$IMG" --dtb "$DTB" --auto-alloc --harvest-ram --arm --reboot-shell

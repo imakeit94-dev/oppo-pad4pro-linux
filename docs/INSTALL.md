@@ -80,18 +80,20 @@ KDIR=/path/to/android16-gki66-out LLVM=1 bash kexec/build-kexec.sh
 1. 在 UFS `sda` 末尾（从 `userdata` 缩小后）创建 GPT 分区，分区标签设为 **`linux_rootfs`**，格式化为 `ext4`（卷标 `opd2409-ubuntu`）。
 2. 部署标准 Ubuntu 26.04.1 LTS ARM64 base + GNOME 50 Wayland 桌面，并添加 SM8750 开源 Mesa 26.2.6 / GNOME 50 APT 源（配合 [`desktop/apt/90-opd2409-sm8750-oss`](../desktop/apt/90-opd2409-sm8750-oss) 与 [`desktop/apt/95-opd2409-no-generic-kernel`](../desktop/apt/95-opd2409-no-generic-kernel) 严格锁定包优先级，避免装入通用内核或覆盖定制 Mesa 驱动）。
 3. 将 `modules.tar.gz` 装入 `/usr/lib/modules/`，将第 2 节从本机提取的固件放入 `/usr/lib/firmware/`。
-4. 进入 Ubuntu 后运行一键集成包：
+4. 进入 Ubuntu 后，先确保已从 SM8750 开源 APT 源安装 `erhai-sensors`（用于 ADSP 传感器套件，可选但推荐），然后运行一键集成包：
 
 ```bash
+sudo apt update && sudo apt install -y erhai-sensors
 sudo bash desktop/install-desktop-pack.sh <你的Ubuntu用户名>
 ```
 
 该脚本会自动完成：
-- APT 保护规则与 `msm` 低延迟 GPU 参数（`retire_poll_ms=1`）
+- APT 保护规则（含 `erhai-sensors`）与 `msm` 低延迟 GPU 参数（`retire_poll_ms=1`）
 - 6× AW88261 扬声器 + WCD939x 双麦克风 + HDMI 音频 UCM2 / PipeWire / WirePlumber 配置
 - 前后双摄 `libcamera 0.7` + Adreno 830 GPU SoftISP 调优（`sc1300cs.yaml` / `sc820cs.yaml`）+ GNOME 相机（Snapshot）
 - 全宽平板虚拟键盘 + GNOME 50 顶栏开关扩展 + Chrome/Wayland `text-input-v3`
-- Pogo 键盘 quirks/hwdb、Wi-Fi/蓝牙持久化地址、背光初始化、zram 与隐藏 Android UFS 分区规则
+- **ADSP 传感器套件与 4 向自动旋转**（从本机 `PARTLABEL=persist` 只读导入原厂传感器注册表与 OPD2409 `socinfo`，配置实测 `ACCEL_MOUNT_MATRIX`、开机防竞态重试、`opd2409-autorotate` 守护服务以及顶栏 + 控制中心一键开关扩展；首次导入后重启一次即可生效）
+- Pogo 键盘 quirks/hwdb、Wi-Fi/蓝牙持久化地址、背光初始化、zram、磁吸合盖休眠（`HandleLidSwitch=suspend`）与隐藏 Android UFS 分区规则
 
 ---
 

@@ -799,6 +799,24 @@ static void opd_harvest_sort_pool(u32 n)
 	}
 }
 
+static bool opd_pool_contains_pa(u32 sorted_n, u64 pa)
+{
+	u32 lo = 0, hi = sorted_n;
+
+	while (lo < hi) {
+		u32 mid = lo + ((hi - lo) >> 1);
+		u64 mpa = g_harvest_pool[mid].pa;
+
+		if (mpa == pa)
+			return true;
+		if (mpa < pa)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return false;
+}
+
 /*
  * Dynamically harvest 100% HLOS-owned, Gunyah Stage-2-safe 4 MiB RAM blocks
  * directly from Android's buddy / contig allocator and pin them until kexec jump.
@@ -819,15 +837,15 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 	u64 cur_bytes = 0;
 	u32 target_low4g = req->min_low4g_blocks ? req->min_low4g_blocks : 96U;
 	u32 pool_n = 0, rej_n = 0, rej_total = 0;
-	u32 ord10_got = 0, ord9_got = 0;
+	u32 ord10_got = 0, ord9_got = 0, hi_contig_got = 0;
 	u32 ext_n = 0, kept_ext = 0, kept_low_ext = 0;
 	u64 low4g_bytes = 0, high_bytes = 0, dropped_bytes = 0;
 	u32 new_pool_n = 0;
 	u64 proof = 0;
 	u32 i, e, p;
 
-	if (cap > 3072U)
-		cap = 3072U;
+	if (cap > 3584U)
+		cap = 3584U;
 	max_bytes = (u64)cap * blk4m_sz;
 	if (target_low4g > 160U)
 		target_low4g = 160U;
@@ -916,6 +934,64 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 	}
 	rej_total += rej_n;
 	rej_n = 0;
+
+#ifdef CONFIG_CONTIG_ALLOC
+	/*
+	 * Pass B0 (RAM Expansion v1.1): actively reclaim fragmented/cached high
+	 * (>= 4 GiB) 4 MiB pageblocks via alloc_contig_range(MIGRATE_MOVABLE).
+	 * Only touches clean allowed_banks (never reserved-memory / GICR LPI /
+	 * unmovable secure heaps), stops immediately on -ENOMEM, and coalesces
+	 * cleanly into large contiguous extents before Pass D EL1 read-proof.
+	 */
+	if (req->allowed_bank_count > 0 &&
+	    pool_n < OPD_KEXEC_MAX_HARVEST_BLOCKS &&
+	    cur_bytes + blk4m_sz <= max_bytes) {
+		u32 sorted_n = pool_n;
+		u32 k;
+		bool oom_stop = false;
+
+		if (sorted_n > 1)
+			opd_harvest_sort_pool(sorted_n);
+
+		for (k = 0; k < req->allowed_bank_count && k < OPD_KEXEC_MAX_MEM_BANKS && !oom_stop; k++) {
+			u64 mb = req->allowed_banks[k].base;
+			u64 me = mb + req->allowed_banks[k].size;
+			u64 cand;
+
+			if (me <= low4g_limit)
+				continue;
+			if (mb < low4g_limit)
+				mb = low4g_limit;
+			cand = ALIGN(mb, blk4m_sz);
+			while (cand + blk4m_sz <= me &&
+			       pool_n < OPD_KEXEC_MAX_HARVEST_BLOCKS &&
+			       cur_bytes + blk4m_sz <= max_bytes) {
+				if (!opd_pool_contains_pa(sorted_n, cand) &&
+				    opd_range_in_bank_list(req->allowed_banks,
+							   req->allowed_bank_count,
+							   cand, blk4m_sz)) {
+					unsigned long spfn = (unsigned long)(cand >> PAGE_SHIFT);
+					int crc = alloc_contig_range(spfn, spfn + 1024,
+								     MIGRATE_MOVABLE,
+								     GFP_KERNEL | __GFP_NOWARN);
+					if (crc == 0) {
+						g_harvest_pool[pool_n].pg = pfn_to_page(spfn);
+						g_harvest_pool[pool_n].pa = cand;
+						g_harvest_pool[pool_n].from_contig = 1;
+						g_harvest_pool[pool_n].order = 10;
+						pool_n++;
+						cur_bytes += blk4m_sz;
+						hi_contig_got++;
+					} else if (crc == -ENOMEM) {
+						oom_stop = true;
+						break;
+					}
+				}
+				cand += blk4m_sz;
+			}
+		}
+	}
+#endif
 
 	/*
 	 * Pass B2: harvest remaining free order-9 (2 MiB) buddy blocks to reclaim
@@ -1055,8 +1131,8 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 	req->out_dropped_blocks = (u32)(dropped_bytes >> 22);
 	req->out_read_proof = proof;
 
-	pr_err("OPD-KEXEC-I9: harvested extents=%u blocks=%u(o10=%u o9=%u low4g=%lluMiB high=%lluMiB dropped=%lluMiB rej=%u) total=%lluMiB proof=0x%llx\n",
-	       req->out_extent_count, g_harvest_count, ord10_got, ord9_got,
+	pr_err("OPD-KEXEC-I9: harvested extents=%u blocks=%u(o10=%u hi_contig=%u o9=%u low4g=%lluMiB high=%lluMiB dropped=%lluMiB rej=%u) total=%lluMiB proof=0x%llx\n",
+	       req->out_extent_count, g_harvest_count, ord10_got, hi_contig_got, ord9_got,
 	       (unsigned long long)(low4g_bytes >> 20), (unsigned long long)(high_bytes >> 20),
 	       (unsigned long long)(dropped_bytes >> 20), rej_total,
 	       (unsigned long long)((low4g_bytes + high_bytes) >> 20), (unsigned long long)proof);

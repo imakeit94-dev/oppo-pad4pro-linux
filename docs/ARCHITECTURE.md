@@ -25,11 +25,16 @@ OPPO Pad 4 Pro（国行 C.35）的早期 Fastboot 通信受限且原厂 `fastboo
 ### 问题现象
 SM8750 运行在 Qualcomm Gunyah EL2 Hypervisor 之下，ColorOS 运行期间会通过 `hyp_assign` / `qcom_dma_heaps` 将部分物理内存划归 TrustZone / 保护 VM（在 HLOS EL1 的 Stage-2 页表中被取消映射）。如果 Linux 直接使用静态 `/proc/iomem` 里的全量 RAM，访问到这些「Stage-2 空洞」时会瞬间触发不可恢复的 **Synchronous External Abort**。
 
-### 解决方案
-- **EL1 实测回收（Zero-Assumption Harvesting）**：Kexec 前，内核模块按 `4 MiB` 与 `2 MiB` 粒度向 ColorOS 伙伴系统申请真正属于 HLOS 且当前空闲的连续物理块（预留 `1024 MiB` 余量防 OOM），并在关闭中断前对每一块执行真实 EL1 物理读取校验（`proof=0x0` 确认 100% 位于 HLOS Stage-2 映射内）；
-- **4 GiB 以下配额保护**：保留最多 `20` 段 `< 4 GiB` 低地址连续块给 DMA32 / `Image` / DTB / PSCI bounce，其余最多合计 `112` 段动态重写进 DTB `/memory/reg`；
+### 解决方案（v1.1 主动页迁移扩容架构）
+- **ColorOS 侧零闪存轻量清理（`boot-ubuntu.sh`）**：Kexec 前先执行 `am kill-all` 释放闲置 Android 后台缓存进程，再触发 `drop_caches=3` 与 `compact_memory=1` 整理高阶页块（全程零闪存写）；
+- **预算模型升级（`opd_kexec_load.c`）**：从旧版保守的 `MemFree - 1024 MiB` 升级为基于 **`MemAvailable - 640 MiB`** 核算安全回收上限；
+- **四阶段零假设回收（`opd_kexec_gki66_main.c`，零新增 GKI KMI 符号）**：
+  1. **Pass A**：优先在 `< 4 GiB` 安全区通过 `alloc_contig_range` 保留连续低址块（供 `Image`、DTB、DMA32 与 PSCI bounce 使用）；
+  2. **Pass B1**：`alloc_pages(GFP_NOWAIT, order=10)` 毫秒级瞬收所有已空闲的 4 MiB 连续块；
+  3. **Pass B0（v1.1 新增）**：对 `>= 4 GiB` 的干净 `allowed_banks`（避开 `/reserved-memory` 与 GICR LPI）以 4 MiB 步进调用 `alloc_contig_range(..., MIGRATE_MOVABLE, GFP_KERNEL | __GFP_NOWARN)` 主动迁移碎片页与页缓存，遇 `-ENOMEM` 立即安全收敛，合并为数 GB 级超大连续段（实测单段可达 `3,760 MiB` + `1,776 MiB`）；
+  4. **Pass B2 + Pass D**：补收 `order=9`（2 MiB）块后，在关中断前对**每一个保留页（每 4 KiB）执行真实 EL1 硬件物理读取校验**（`proof=0x0` 确认 100% 位于 HLOS Stage-2 映射内），最终重写至 DTB `/memory/reg`（最多 112 段，含最多 20 段 `< 4 GiB`）；
 - **PSCI Bounce 补丁（`15-psci-low4g-bounce.patch`）**：保证热启动 SMP 拉起从核时，传递给 TrustZone/PSCI 的引导栈与参数始终位于低 4 GiB 物理安全区。
-- **实测结果**：单次热启动稳定回收约 **6.88–6.93 GiB** 连续物理页（Ubuntu 可用 **6.65 GiB RAM + 3.32 GiB zram**），实机连续运行 **0 次 Stage-2 异常**。
+- **实测结果**：单次热启动实测回收 **`9,932 MiB`**（`184 MiB` `< 4 GiB` + `9,748 MiB` `>= 4 GiB`），Ubuntu 可用物理内存从 v1.0 的 `6.65 GiB` 跃升至 **`9.40 GiB`（`MemTotal: 9,860,628 kB`）+ `4.70 GiB` zram（总有效内存约 `14.1 GiB`）**，实机运行 **0 次 Stage-2 异常 / 0 次 SError**。
 
 ---
 
@@ -84,3 +89,18 @@ SM8750 运行在 Qualcomm Gunyah EL2 Hypervisor 之下，ColorOS 运行期间会
 
 - 搭配全宽平板虚拟键盘扩展 `osk-tablet@tablet-linux` 与自研 GNOME 50 顶栏一键开关扩展 `osk-toggle@opd2409`；
 - 通过 [`desktop/osk/configure-tablet-osk.sh`](../desktop/osk/configure-tablet-osk.sh) 为 Chrome 注入 `--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3`（写入用户目录 `~/.local/share/applications/`，APT 更新不覆盖）并设置全局 `ELECTRON_OZONE_PLATFORM_HINT=wayland` / `QT_QPA_PLATFORM=wayland` / `MOZ_ENABLE_WAYLAND=1`，解决浏览器与跨平台应用无法自动拉起屏幕键盘的问题。
+
+---
+
+## 7. ADSP 传感器套件、4 向自动旋转与磁吸合盖休眠（`desktop/sensors/`）
+
+### 传感器硬件与 ADSP SSC 链路
+OPD2409 的加速度计/陀螺仪（Bosch `BMI3x0`）、环境光（`STK37600`）与磁力计（`MXG4300`）挂载于 ADSP 侧的 Qualcomm Sensor Core（SSC），需通过 `fastrpc.ko` + `erhai-sensors`（`hexagonrpcd` + `libssc` + 支持 SSC 的 `iio-sensor-proxy`）以及本机 `persist` 分区的传感器注册表 + OPD2409 `socinfo`（`hw_platform=MTP`、`soc_id=639`）在 ADSP 首次 Attach 时完成初始化。
+
+### 关键排错与工程方案
+1. **开机 FastRPC 时序防竞态（`10-opd2409-boot-retry.conf`）**：内核启动约 3.6s 创建 `/dev/fastrpc-adsp-secure` 节点，此时 ADSP GLINK/PDR 通道尚需数十毫秒完成注册，直接 attach 会以 `exit 4` 失败。通过 `ExecStartPre=/bin/sleep 2` 与仅针对 `RestartForceExitStatus=4` 的有限重试，确保冷启动 100% 稳定挂载，同时避免已挂载后循环重启。
+2. **休眠/唤醒恢复与 4 向自动旋转守护（`opd2409-autorotate`）**：
+   - `erhai-sensors-sleep.service` 在磁吸合盖休眠（`gpio-keys` `SW_LID`）时会自动暂停并在唤醒后重启 `iio-sensor-proxy`，以防 ADSP 持续中断打断深睡；
+   - `iio-sensor-proxy` 重启瞬间会先抢占 D-Bus 名称、约 160ms 后才异步完成 SSC 传感器探测，导致 GNOME 50（Mutter）错过 `HasAccelerometer` 并隐藏内置旋转开关；
+   - 自研用户态守护进程 [`desktop/sensors/opd2409-autorotate`](../desktop/sensors/opd2409-autorotate) 直接监听 `net.hadess.SensorProxy` 与 `orientation-lock` GSettings，在休眠唤醒后 200ms 内自动重新 `ClaimAccelerometer`，并通过 Mutter 原生 `org.gnome.Mutter.DisplayConfig.ApplyMonitorsConfig`（临时模式 `method=1`，无确认弹窗）精准旋转 `DSI-1`（四向实测校准矩阵 `ACCEL_MOUNT_MATRIX="0, 1, 0; -1, 0, 0; 0, 0, 1"`），外接 HDMI 双屏时自动跳过保护多屏布局。
+3. **双入口一键开关（`autorotate-toggle@opd2409`）**：提供顶栏一键图标（位于虚拟键盘图标旁，支持触控轻点）与右上角控制中心原生「自动旋转」快捷磁贴，与系统 `orientation-lock` 实时双向联动；锁定时自动释放加速度计流以省电。

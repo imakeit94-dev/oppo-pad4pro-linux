@@ -82,6 +82,9 @@ cp -a "$DIR/osk/osk-toggle/osk-toggle@opd2409" "$EXT_DIR/"
 chown -R "$USER_NAME:$USER_NAME" "$USER_HOME/.local/share/gnome-shell"
 bash "$DIR/osk/configure-tablet-osk.sh" "$USER_NAME"
 
+echo "=== 7. ADSP Sensors, 4-Way Auto-Rotation Daemon & GNOME 50 Toggle ==="
+bash "$DIR/sensors/setup-sensors.sh" "$USER_NAME"
+
 systemd-hwdb update || true
 udevadm control --reload-rules || true
 echo "OPD2409_DESKTOP_PACK_INSTALLED_OK"

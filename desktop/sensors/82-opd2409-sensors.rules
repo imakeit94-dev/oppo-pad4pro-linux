@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Verified 4-way accelerometer mount matrix on OPPO Pad 4 Pro (OPD2409, BMI3x0 ADSP SSC)
+ACTION=="remove", GOTO="opd2409_sensors_end"
+SUBSYSTEM!="misc", GOTO="opd2409_sensors_end"
+KERNEL!="fastrpc-adsp|fastrpc-adsp-secure", GOTO="opd2409_sensors_end"
+ENV{ACCEL_MOUNT_MATRIX}="0, 1, 0; -1, 0, 0; 0, 0, 1"
+LABEL="opd2409_sensors_end"
