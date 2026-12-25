@@ -6,6 +6,8 @@ Run native **ARM64 Ubuntu 26.04.1 LTS + GNOME 50 Wayland** directly on **OPPO Pa
 
 Android's boot chain (`boot_a`, `init_boot_a`, `vendor_boot_a`, `recovery_a`, `super`, and slot B) is **never modified or flashed**. Rebooting from Ubuntu returns cleanly to stock ColorOS, and a lightweight ColorOS switcher app lets you jump back into Ubuntu with one tap.
 
+https://github.com/user-attachments/assets/00cc976b-f391-44bf-8361-2baf1e8bddab
+
 > ⚠️ **Disclaimer**: This project is intended for developers and enthusiasts familiar with unlocked bootloaders, KernelSU root, UFS partitioning, and mainline Linux bring-up. Always back up your personal data before partitioning or running kernel experiments. **No proprietary OPPO, OnePlus, or Qualcomm firmware binaries are distributed in this repository**—users extract the required firmware directly from their own device.
 
 ---

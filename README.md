@@ -4,6 +4,8 @@
 
 将 **原生 ARM64 Ubuntu 26.04.1 LTS + GNOME 50 Wayland** 运行在国行 **OPPO Pad 4 Pro（OPD2409 / OP615CL1 / SM8750P 骁龙 8 至尊版）** 上——采用 **零闪存写入 GKI 6.6 Kexec 热启动架构**，完全不刷写、不修改 Android 启动链（`boot_a` / `init_boot_a` / `vendor_boot_a` / `recovery_a` / `super` 全程零改写），ColorOS 与原生 Ubuntu 一键自由切换、重启即回 ColorOS。
 
+https://github.com/user-attachments/assets/00cc976b-f391-44bf-8361-2baf1e8bddab
+
 > ⚠️ **风险与免责声明**：本项目面向具备 Bootloader 解锁、Root（KernelSU）与 Linux 系统操作经验的开发者与极客。尽管采用零闪存 Kexec 架构保护 Android 启动链，但任何分区调整或内核实验均存在数据丢失风险，请在操作前务必完整备份个人数据。本仓库**不包含任何 OPPO / OnePlus / Qualcomm 专有闭源固件或个人设备数据**，用户需从自己的设备合法提取所需固件。
 
 ---
