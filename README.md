@@ -6,6 +6,8 @@
 
 https://github.com/user-attachments/assets/00cc976b-f391-44bf-8361-2baf1e8bddab
 
+> 🎬 **完整演示视频**：[YouTube (1080p)](https://youtu.be/JlVJa1KIzBs)
+
 > ⚠️ **风险与免责声明**：本项目面向具备 Bootloader 解锁、Root（KernelSU）与 Linux 系统操作经验的开发者与极客。尽管采用零闪存 Kexec 架构保护 Android 启动链，但任何分区调整或内核实验均存在数据丢失风险，请在操作前务必完整备份个人数据。本仓库**不包含任何 OPPO / OnePlus / Qualcomm 专有闭源固件或个人设备数据**，用户需从自己的设备合法提取所需固件。
 
 ---

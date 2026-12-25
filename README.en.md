@@ -8,6 +8,8 @@ Android's boot chain (`boot_a`, `init_boot_a`, `vendor_boot_a`, `recovery_a`, `s
 
 https://github.com/user-attachments/assets/00cc976b-f391-44bf-8361-2baf1e8bddab
 
+> 🎬 **Full 1080p Demo Video**: [YouTube](https://youtu.be/JlVJa1KIzBs)
+
 > ⚠️ **Disclaimer**: This project is intended for developers and enthusiasts familiar with unlocked bootloaders, KernelSU root, UFS partitioning, and mainline Linux bring-up. Always back up your personal data before partitioning or running kernel experiments. **No proprietary OPPO, OnePlus, or Qualcomm firmware binaries are distributed in this repository**—users extract the required firmware directly from their own device.
 
 ---
