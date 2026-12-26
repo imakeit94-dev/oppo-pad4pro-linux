@@ -102,11 +102,14 @@
 	dma-channel-mask = <0x1c>;
 };
 &i2c9 { status = "okay"; };
-&i2c_hub_2 { status = "disabled"; };
+/* Dual SC8547A 2:1 Charge Pumps + SuperVOOC/PD-PPS/UFCS Fast Charging
+ * (100% verified against OPD2409 C.35 live.dtb: i2c@9a0000 primary + i2c@988000 slave @ 0x6f,
+ *  tlmm gpio163 IRQ, pmk8550_vadc 0x74c batt_con_therm_adc & 0x747 usb_con_therm_adc) */
+&i2c_hub_2 { status = "okay"; };
 &i2c_hub_3 { status = "disabled"; };
-&i2c_hub_8 { status = "disabled"; };
-&pps_cp_primary { status = "disabled"; };
-&pps_cp_secondary { status = "disabled"; };
+&i2c_hub_8 { status = "okay"; };
+&pps_cp_primary { status = "okay"; };
+&pps_cp_secondary { status = "okay"; };
 &cps8601 { status = "disabled"; };
 &pm8550_flash { status = "disabled"; };
 &lpass_vamacro { status = "okay"; };

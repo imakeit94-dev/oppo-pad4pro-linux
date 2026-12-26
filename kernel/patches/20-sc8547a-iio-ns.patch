@@ -1,0 +1,10 @@
+--- a/drivers/power/supply/sc8547a.c
++++ b/drivers/power/supply/sc8547a.c
+@@ -4111,6 +4111,7 @@
+ };
+ module_i2c_driver(sc8547a_driver);
+ 
++MODULE_IMPORT_NS("IIO_CONSUMER");
+ MODULE_FIRMWARE("oneplus/erhai/ufcs-auth.bin");
+ MODULE_DESCRIPTION("Southchip SC8547A charge pump / VOOC PHY driver");
+ MODULE_LICENSE("GPL");

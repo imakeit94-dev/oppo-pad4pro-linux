@@ -17,3 +17,4 @@
 17-asoc-runtime-count.patch
 18-a8xx-irq-diag.patch
 19-msm-retire-poll.patch
+20-sc8547a-iio-ns.patch

@@ -32,7 +32,7 @@ Tested live on retail **OPPO Pad 4 Pro (`OPD2409`, ColorOS C.35 / Android 16 / G
 | **Speakers & Mics** | 6× AW88261 Amps + WCD939x Dual Internal Mics + ADSP | ✅ Verified | Custom ALSA UCM2 (`-15 dB` safe speaker gain) + PipeWire stereo mic capture + HDMI audio |
 | **Dual Cameras** | Rear 13MP `SC1300CS` (+ `CN3927` AF) + Front 8MP `SC820CS` | ✅ Verified | Resolves ColorOS `gpi_dma2` GPII 1 handoff conflict; libcamera 0.7 + Adreno 830 GPU SoftISP **@ 30 FPS** on both sensors |
 | **Wireless** | Qualcomm WCN7860 Wi-Fi 7 & Bluetooth | ✅ Verified | Automatic GICR LPI `/memreserve/` injection; persistent Wi-Fi MAC & BT BDADDR |
-| **Power & RTC** | ADSP `pmic-glink` + `qcom_battmgr` + PMK8550 RTC | ✅ Verified | Battery level/charging status & hardware RTC |
+| **Battery & Fast Charging** | Dual `SC8547A` 2:1 Charge Pumps + ADSP `pmic-glink` + `qcom_battmgr` + PMK8550 RTC | ✅ Verified | Live-verified **USB-PD / PPS (`9.14V/5A` APDO) dual 2:1 parallel charge-pump fast charging** (CUKTECH PD charger) with live USB/battery NTC thermal protection; **UFCS** & **SuperVOOC** PHY enabled, clean 5V handoff before suspend/reboot |
 | **Sensors & 4-Way Auto-Rotate** | ADSP SSC (`bmi3x0` accel/gyro, `stk37600` ALS, `mxg4300` mag) | ✅ Verified | **4-way auto-rotation** (hardware-verified `ACCEL_MOUNT_MATRIX`, top-bar & Quick Settings toggle, suspend/resume recovery) + auto-brightness |
 | **Magnetic Cover Sleep** | `gpio-keys` Hall Sensor (`SW_LID`) | ✅ Verified | Magnetic folio close suspends cleanly (pausing ADSP sensor streams); open wakes cleanly |
 
@@ -41,7 +41,7 @@ Tested live on retail **OPPO Pad 4 Pro (`OPD2409`, ColorOS C.35 / Android 16 / G
 ## Repository Structure
 
 - [`kexec/`](kexec/) — Zero-flash Android 16 GKI 6.6 Kexec LKM, AArch64 MMU-off trampoline, dynamic Stage-2-safe RAM harvester (`opd_kexec_load.c`), and launcher (`boot-ubuntu.sh`).
-- [`kernel/`](kernel/) — Linux 7.4 (`sm8750`) config fragment, 3 Device Tree sources (`opd2409-d1-dock.dts`, `usbhost`, `rescue`), BusyBox `switch_root` initramfs, 19 ordered patches (`patches/series`), and standalone `build-kernel.sh`.
+- [`kernel/`](kernel/) — Linux 7.4 (`sm8750`) config fragment, 3 Device Tree sources (`opd2409-d1-dock.dts`, `usbhost`, `rescue`), BusyBox `switch_root` initramfs, 20 ordered patches (`patches/series`), and standalone `build-kernel.sh`.
 - [`desktop/`](desktop/) — Ubuntu 26.04.1 LTS + GNOME 50 integration pack: ALSA UCM2 & PipeWire audio, libcamera SoftISP dual-camera setup, full-width OSK & GNOME 50 toggle extension, ADSP sensors & 4-way auto-rotation daemon/toggle (`desktop/sensors/`), Adreno 830 modprobe tuning, udev/libinput/hwdb rules, APT protection pins, and `install-desktop-pack.sh`.
 - [`coloros-app/`](coloros-app/) — Lightweight ColorOS switcher APK (`MainActivity` + `UbuntuTileService`) and KernelSU action module fallback.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Technical deep dive into every kexec and hardware bring-up fix.

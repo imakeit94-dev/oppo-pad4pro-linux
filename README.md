@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/00cc976b-f391-44bf-8361-2baf1e8bddab
 | **扬声器与麦克风** | 6× AW88261 功放 + WCD939x 双内置麦克风 + ADSP | ✅ 已实机验证 | ALSA UCM2 独立配置（硬件 `-15 dB` 防爆音保护）+ PipeWire 外放/HDMI/双麦录音全通 |
 | **前后双摄** | 后置 13MP `SC1300CS`（+ `CN3927` 马达）+ 前置 8MP `SC820CS` | ✅ 已实机验证 | 解决 ColorOS `gpi_dma2` GPII 1 占用冲突；libcamera 0.7 + Adreno 830 GPU SoftISP **双摄 30 FPS**，GNOME 相机直出 |
 | **无线网络与蓝牙** | Qualcomm WCN7860 Wi-Fi 7 & Bluetooth | ✅ 已实机验证 | 自动注入 GICR LPI `/memreserve/`；持久化 MAC/BDADDR，Wi-Fi 7 与蓝牙稳定工作 |
-| **电池与充电** | ADSP `pmic-glink` + `qcom_battmgr` + PMK8550 RTC | ✅ 已实机验证 | 电量/充电状态可读，系统 RTC 正常 |
+| **电池与快充** | 双 `SC8547A` 2:1 电荷泵 + ADSP `pmic-glink` + `qcom_battmgr` + PMK8550 RTC | ✅ 已实机验证 | 实测酷态科 **USB-PD / PPS（`9.14V/5A` APDO）双电荷泵 2:1 并联直充** + USB/电池接口 NTC 温控保护；同步启用 **UFCS** 与原厂 **SuperVOOC** 协议栈，休眠/重启自动退回 5V |
 | **传感器与 4 向自动旋转** | ADSP SSC（`bmi3x0` 加速度/陀螺仪 + `stk37600` 环境光 + `mxg4300` 磁力计） | ✅ 已实机验证 | **4 向自动旋转**（实测精准 `ACCEL_MOUNT_MATRIX` + 顶栏一键图标 & 控制中心磁贴 + 休眠唤醒 200ms 自动恢复）+ 自动亮度 |
 | **磁吸合盖休眠** | `gpio-keys` Hall 霍尔传感器（`SW_LID`） | ✅ 已实机验证 | 磁吸保护套合盖自动休眠（同步暂停 ADSP 传感器流防耗电）、开盖自动唤醒 |
 
@@ -51,11 +51,11 @@ oppo-pad4pro-linux/
 │   ├── opd_kexec_load.c       # 用户态加载器（动态 Stage-2 安全内存回收 + FDT 实时修补）
 │   ├── boot-ubuntu.sh         # 启动入口脚本（自动解除 OPLUS PMIC S2 硬件看门狗）
 │   └── build-kexec.sh         # 独立编译脚本
-├── kernel/                    # Linux 7.4 (sm8750) 内核配置、设备树、initramfs 与 19 个补丁
+├── kernel/                    # Linux 7.4 (sm8750) 内核配置、设备树、initramfs 与 20 个补丁
 │   ├── d1-opd2409.config      # 生产内核配置叠加片段
 │   ├── dts/                   # opd2409-d1-dock.dts（日常全功能）、usbhost、rescue 备份设备树
 │   ├── initramfs/init         # 极简 BusyBox switch_root（支持 PARTLABEL、opd.session、USB 救援壳）
-│   ├── patches/               # 按序编号的 19 个硬件与 Kexec 适配补丁 + series 清单
+│   ├── patches/               # 按序编号的 20 个硬件与 Kexec 适配补丁 + series 清单
 │   ├── sdam2-trace/           # 可选 PMIC SDAM2 早期启动诊断追踪 + GPU 帧率检测工具
 │   └── build-kernel.sh        # 独立跨平台/原生 ARM64 内核编译脚本
 ├── desktop/                   # Ubuntu 26.04.1 LTS + GNOME 50 桌面与外设配置包

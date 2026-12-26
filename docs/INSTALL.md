@@ -34,7 +34,7 @@
 
 ## 3. 编译 Linux 7.4 内核、模块与设备树（`kernel/`）
 
-脚本 [`kernel/build-kernel.sh`](../kernel/build-kernel.sh) 会自动拉取基线 `yzddmr6/linux-sm8750`（commit `e87020348141086978e542fcd9661fbf4359e82a`），按 [`kernel/patches/series`](../kernel/patches/series) 顺序应用全部 19 个补丁并构建 `Image`、`modules.tar.gz` 与 3 份 DTB：
+脚本 [`kernel/build-kernel.sh`](../kernel/build-kernel.sh) 会自动拉取基线 `yzddmr6/linux-sm8750`（commit `e87020348141086978e542fcd9661fbf4359e82a`），按 [`kernel/patches/series`](../kernel/patches/series) 顺序应用全部 20 个补丁并构建 `Image`、`modules.tar.gz` 与 3 份 DTB：
 
 ```bash
 # 全量编译（需要 ARM64 静态 busybox 用于打包内置 switch_root initramfs）
@@ -46,7 +46,7 @@ bash kernel/build-kernel.sh --dtb-only
 
 构建产物位于 `build/kernel/out/`：
 - `Image`（内置最小 BusyBox `switch_root` initramfs，支持 `PARTLABEL=linux_rootfs`、`opd.session=<sec>`、`opd.rescue=1`）
-- `opd2409-d1-dock.dtb`（日常全功能：Type-C 拓展坞 USB 3.x + HDMI/DP + 6 扬声器 + 双麦 + 前后双摄 + `gpi_dma2` `0x1c` 修复）
+- `opd2409-d1-dock.dtb`（日常全功能：Type-C 拓展坞 USB 3.x + HDMI/DP + 6 扬声器 + 双麦 + 前后双摄 + 双 `SC8547A` 2:1 快充电荷泵 PD/PPS/UFCS/SuperVOOC + `gpi_dma2` `0x1c` 修复）
 - `opd2409-d1.dtb`（USB 外设 NCM+ACM 救援模式）
 - `opd2409-d1-usbhost.dtb`（备用 USB 2.0 Host 模式）
 - `modules.tar.gz`（安装至 Ubuntu 根目录 `/usr/lib/modules/7.4.0-rc2-opd2409-d1/`）

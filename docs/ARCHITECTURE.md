@@ -104,3 +104,21 @@ OPD2409 的加速度计/陀螺仪（Bosch `BMI3x0`）、环境光（`STK37600`�
    - `iio-sensor-proxy` 重启瞬间会先抢占 D-Bus 名称、约 160ms 后才异步完成 SSC 传感器探测，导致 GNOME 50（Mutter）错过 `HasAccelerometer` 并隐藏内置旋转开关；
    - 自研用户态守护进程 [`desktop/sensors/opd2409-autorotate`](../desktop/sensors/opd2409-autorotate) 直接监听 `net.hadess.SensorProxy` 与 `orientation-lock` GSettings，在休眠唤醒后 200ms 内自动重新 `ClaimAccelerometer`，并通过 Mutter 原生 `org.gnome.Mutter.DisplayConfig.ApplyMonitorsConfig`（临时模式 `method=1`，无确认弹窗）精准旋转 `DSI-1`（四向实测校准矩阵 `ACCEL_MOUNT_MATRIX="0, 1, 0; -1, 0, 0; 0, 0, 1"`），外接 HDMI 双屏时自动跳过保护多屏布局。
 3. **双入口一键开关（`autorotate-toggle@opd2409`）**：提供顶栏一键图标（位于虚拟键盘图标旁，支持触控轻点）与右上角控制中心原生「自动旋转」快捷磁贴，与系统 `orientation-lock` 实时双向联动；锁定时自动释放加速度计流以省电。
+
+---
+
+## 8. 双路 `SC8547A` 2:1 电荷泵与 PD/PPS · UFCS · SuperVOOC 快充（`v1.2`）
+
+### 硬件拓扑（与 OPD2409 原厂 C.35 `live.dtb` 100% 核对一致）
+- **主电荷泵（`pps_cp_primary`）**：SouthChip `SC8547A` 挂载于 `i2c@9a0000`（`i2c_hub_8`）地址 `0x6f`，中断脚 `tlmm gpio163`，挂载 `pmk8550_vadc` 通道 `0x74c`（电池接口 NTC）与 `0x747`（USB 接口 NTC）；
+- **从电荷泵（`pps_cp_secondary`）**：SouthChip `SC8547A` 挂载于 `i2c@988000`（`i2c_hub_2`）地址 `0x6f`，高功率阶段与主泵并联（`slave CP: parallel hw profile applied`）。
+
+### 驱动栈与模块化补丁
+- 在 [`kernel/d1-opd2409.config`](../kernel/d1-opd2409.config) 开启 3 个纯 `=m` 模块（不改动核心内核 ABI）：
+  - `CONFIG_CHARGER_SC8547A=m`（`sc8547a.ko`：双 2:1 电荷泵 + 硬件 OVP/OCP/NTC 保护 + SuperVOOC PHY）
+  - `CONFIG_CHARGER_ERHAI_PPS=m`（`erhai_pps.ko`：ADSP USB-PD / PPS 快充状态机）
+  - `CONFIG_OPLUS_UFCS_CLASS=m`（`ufcs_class.ko`：UFCS 融合快充协议栈，无需额外闭源固件即可支持高电流档位）
+- **Linux 7.4 模块命名空间补丁（[`20-sc8547a-iio-ns.patch`](../kernel/patches/20-sc8547a-iio-ns.patch)）**：上游默认内置编译时未声明 `IIO_CONSUMER` 命名空间，模块化编译时 `modpost` 会拦截 `devm_iio_channel_get` / `iio_read_channel_processed`，补 1 行 `MODULE_IMPORT_NS("IIO_CONSUMER");` 即可完美通过。
+- **实机验证结果（酷态科 PD 充电器）**：
+  - 主/从 `SC8547A` 双泵均无报错探测，实时监测接口温度（`battery=21.7°C`, `usb=22.3°C`, `errors=0/0`）；
+  - `qcom_battmgr` + `erhai_pps` 自动握手 `[PD_PPS]`（`9.14V / 5A` APDO），双电荷泵成功切入 2:1 并联直充（`master engaged 2:1`, `slave CP: parallel hw profile applied`, `cp on buck off`, `VBUS 8.76–8.91V`），高电量段沿电芯温控安全曲线平滑降流；系统休眠或重启回 ColorOS 前自动释放电荷泵并退回 5V。
