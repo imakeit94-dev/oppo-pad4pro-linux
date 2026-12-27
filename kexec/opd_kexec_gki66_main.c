@@ -259,38 +259,42 @@ static bool opd_write_sdam2_stage(u8 stage, u8 el_mmu, u8 *out_expected)
 
 static int opd_write_and_verify_c1(u32 apid)
 {
-	void __iomem *obs;
+	void __iomem *obs = ioremap(OPD_SM8750_SPMI_OBSRVR_PA, 0x80000);
 	void __iomem *port;
-	u8 expected[6];
-	u8 got[6];
-	int i;
+	int attempt;
 
-	if (!opd_write_sdam2_stage(0xc1, 0x11, expected)) {
-		pr_err("OPD-KEXEC-I9: SDAM2 stage 0xc1 write failed (nonce=0x%02x)\n",
-		       g_nonce);
-		return -EIO;
-	}
-
-	obs = ioremap(OPD_SM8750_SPMI_OBSRVR_PA, 0x80000);
 	if (!obs)
 		return -ENOMEM;
 	port = obs + 0x20 * apid;
-	for (i = 0; i < 6; i++) {
-		if (!opd_spmi_read_byte(port, (u8)(0x70 + i), &got[i])) {
-			iounmap(obs);
-			pr_err("OPD-KEXEC-I9: SDAM2 stage 0xc1 readback failed at byte %d\n", i);
-			return -EIO;
+	for (attempt = 1; attempt <= 3; attempt++) {
+		u8 expected[6] = { 0 }, got[6] = { 0 };
+		bool wrote = opd_write_sdam2_stage(0xc1, 0x11, expected);
+		int readback, i = 0;
+
+		/* Only a complete but mismatching observation merits a second
+		 * read without a rewrite. Partial reads never verify a stamp. */
+		for (readback = 0; wrote && readback < 2; readback++) {
+			memset(got, 0, sizeof(got));
+			for (i = 0; i < 6; i++)
+				if (!opd_spmi_read_byte(port, (u8)(0x70 + i), &got[i]))
+					break;
+			if (i != 6)
+				break;
+			if (!memcmp(expected, got, sizeof(expected))) {
+				iounmap(obs);
+				return 0;
+			}
 		}
+		pr_err("OPD-KEXEC-I9: SDAM2 0xc1 attempt=%d wrote=%d read_bytes=%d exp=%02x%02x%02x%02x%02x%02x got=%02x%02x%02x%02x%02x%02x\n",
+		       attempt, wrote, i, expected[0], expected[1], expected[2],
+		       expected[3], expected[4], expected[5],
+		       got[0], got[1], got[2], got[3], got[4], got[5]);
+		if (attempt < 3)
+			udelay(200);
 	}
 	iounmap(obs);
-
-	if (memcmp(expected, got, sizeof(expected)) != 0) {
-		pr_err("OPD-KEXEC-I9: SDAM2 0xc1 mismatch exp=%02x%02x%02x%02x%02x%02x got=%02x%02x%02x%02x%02x%02x\n",
-		       expected[0], expected[1], expected[2], expected[3], expected[4], expected[5],
-		       got[0], got[1], got[2], got[3], got[4], got[5]);
-		return -EIO;
-	}
-	return 0;
+	pr_err("OPD-KEXEC-I9: SDAM2 0xc1 verification failed after 3 attempts\n");
+	return -EIO;
 }
 
 static int opd_sm8750_precheck(u32 *out_apid)
@@ -506,8 +510,204 @@ static void opd_reset_stage_only_locked(void)
 	memset(&g_lpi_info, 0, sizeof(g_lpi_info));
 }
 
+/* SPDX-License-Identifier: GPL-2.0-only
+ * V13 opt-in observer for the pinned December source. No per-event
+ * allocation, no physical addresses and no per-page/per-block logging.
+ * The caller already holds g_lock. Time spans refer to phases, not CPU time.
+ */
+#ifdef __KERNEL__
+#include <linux/timekeeping.h>
+#endif
+
+enum { P0_A, P0_B1, P0_B0, P0_B2, P0_B3, P0_C, P0_D, P0_N };
+struct p0_contig {
+	u32 busy, nomem, other;
+};
+struct p0_stats {
+	u64 begin, last, ns[P0_N];
+	struct p0_contig a, b0, b3;
+	u32 low_tried, low_ok;
+	u32 b3_tried[4], b3_ok[4], b3_blocks;
+	u32 a_blocks, b1_rej, b2_rej;
+	u32 hist[8], max_ext, rej_band[4];
+	u32 stop[P0_C];
+	u32 tried[3], ok[3], ext_pre_b0;
+};
+
+/* Only count B1 allocations rejected by the unchanged range predicate. */
+static void v13_rejected(struct p0_stats *s, u64 pa)
+{
+	u32 band = pa < 0x100000000ULL ? 0 :
+		   pa >= 0x8c0000000ULL && pa < 0x900000000ULL ? 1 :
+		   pa >= 0xaffc00000ULL && pa < 0xb00000000ULL ? 2 : 3;
+
+	s->rej_band[band]++;
+}
+
+static void p0_contig_result(struct p0_contig *s, int rc)
+{
+	if (rc == -EBUSY)
+		s->busy++;
+	else if (rc == -ENOMEM)
+		s->nomem++;
+	else if (rc)
+		s->other++;
+}
+
+static void p0_finish(struct p0_stats *s, unsigned int phase)
+{
+	u64 now = ktime_get_ns();
+
+	s->ns[phase] = now - s->last;
+	s->last = now;
+}
+
+/* Bit sets, not a claim that exactly one predicate was true.
+ * 1 budget, 2 block table, 4 reject table, 8 target, 16 -ENOMEM stop,
+ * 32 buddy returned NULL, 64 end of bank scan, 128 unavailable pass,
+ * 256 B3 attempt limit, 512 B3 time budget. */
+static u32 p0_limits(u32 n, u64 cur, u64 size, u64 max, u32 rejected)
+{
+	return (cur + size > max ? 1U : 0U) |
+	       (n >= OPD_KEXEC_MAX_HARVEST_BLOCKS ? 2U : 0U) |
+	       (rejected >= OPD_KEXEC_MAX_HARVEST_REJ ? 4U : 0U);
+}
+
+/* Buckets in MiB: 2, 4, 6, 8, 10..12, 14..16, 18..32, >32. */
+static void p0_drop(struct p0_stats *s, u64 bytes)
+{
+	u64 m = bytes >> 20;
+
+	s->hist[m <= 8 ? m / 2 - 1 : m <= 12 ? 4 : m <= 16 ? 5 : m <= 32 ? 6 : 7]++;
+}
+
+/* g_lock covers reset, publication and each read. Never expose a partial
+ * record on formatter overflow. A decimal u64 needs at most 20 digits. */
+static char g_v13_k1_buf[768];
+static u32 g_v13_k1_len;
+
+static void v13_char(u32 *n, char c)
+{
+	if (*n < sizeof(g_v13_k1_buf))
+		g_v13_k1_buf[(*n)++] = c;
+}
+
+static void v13_number(u32 *n, u64 v)
+{
+	char digits[20];
+	u32 i = 0;
+
+	do {
+		digits[i++] = '0' + v % 10;
+		v /= 10;
+	} while (v);
+	while (i)
+		v13_char(n, digits[--i]);
+}
+
+static __attribute__((__noinline__)) void v13_field(u32 *n, const char *name, const u64 *values, u32 count)
+{
+	u32 i;
+
+	while (*name)
+		v13_char(n, *name++);
+	for (i = 0; i < count; ++i) {
+		v13_char(n, i ? ',' : '=');
+		v13_number(n, values[i]);
+	}
+}
+
+static void p0_report(const struct p0_stats *s, u32 b1, u32 b0, u32 b2,
+		      u32 merged, u32 kept, u32 priority_low, u64 low, u64 high, u64 dropped)
+{
+	const bool v1 = s->max_ext == OPD_KEXEC_MAX_HARVEST_EXTENTS;
+	const bool v2 = s->max_ext == OPD_KEXEC_MAX_HARVEST_EXTENTS_V2;
+	const char *tag = v1 ? "OPD-P2-K1 t" : v2 ? "OPD-P3-K1 t" : "OPD-V13-K1 t";
+	u32 n = 0;
+
+#define V13_FIELD(key, ...) do { \
+	const u64 values[] = { __VA_ARGS__ }; \
+	v13_field(&n, key, values, sizeof(values) / sizeof(values[0])); \
+} while (0)
+	/* Old stagers validate every field after a successful ioctl. Keep
+	 * their complete read grammars as well as their binary layouts. */
+	V13_FIELD(tag, s->begin, s->last);
+	if (v1 || v2) {
+		V13_FIELD(" ns", s->ns[P0_A], s->ns[P0_B1], s->ns[P0_B0],
+			  s->ns[P0_B2], s->ns[P0_C], s->ns[P0_D]);
+		V13_FIELD(" blocks", s->a_blocks, b1, b0, b2);
+	} else {
+		v13_field(&n, " ns", s->ns, P0_N);
+		V13_FIELD(" blocks", s->a_blocks, b1, b0, b2, s->b3_blocks);
+	}
+	V13_FIELD(" rej", s->b1_rej, s->b2_rej);
+	if (v1 || v2) {
+		V13_FIELD(" err", s->a.busy, s->a.nomem, s->a.other,
+			  s->b0.busy, s->b0.nomem, s->b0.other);
+		V13_FIELD(" stop", s->stop[0], s->stop[1], s->stop[2], s->stop[3]);
+	} else {
+		V13_FIELD(" err", s->a.busy, s->a.nomem, s->a.other,
+			  s->b0.busy, s->b0.nomem, s->b0.other,
+			  s->b3.busy, s->b3.nomem, s->b3.other);
+		V13_FIELD(" stop", s->stop[0], s->stop[1], s->stop[2], s->stop[3], s->stop[4]);
+	}
+	V13_FIELD(" ext", merged, kept, priority_low);
+	V13_FIELD(" bytes", low, high, dropped);
+	V13_FIELD(" drop", s->hist[0], s->hist[1], s->hist[2], s->hist[3],
+		 s->hist[4], s->hist[5], s->hist[6], s->hist[7]);
+	V13_FIELD(" br1", s->tried[0], s->ok[0]);
+	V13_FIELD(" br2", s->tried[1], s->ok[1]);
+	V13_FIELD(" edge", s->tried[2], s->ok[2]);
+	V13_FIELD(" ext_pre_b0", s->ext_pre_b0);
+	if (!v1) {
+		V13_FIELD(" max_ext", s->max_ext);
+		V13_FIELD(" rej_band", s->rej_band[0], s->rej_band[1], s->rej_band[2], s->rej_band[3]);
+	}
+	if (!v1 && !v2) {
+		V13_FIELD(" low_br2", s->low_tried, s->low_ok);
+		V13_FIELD(" b3_sub", s->b3_tried[0], s->b3_ok[0], s->b3_tried[1], s->b3_ok[1],
+			  s->b3_tried[2], s->b3_ok[2], s->b3_tried[3], s->b3_ok[3]);
+	}
+#undef V13_FIELD
+	v13_char(&n, '\n');
+	if (n >= sizeof(g_v13_k1_buf)) {
+		g_v13_k1_len = 0;
+		return;
+	}
+	g_v13_k1_buf[n] = '\0';
+	g_v13_k1_len = n;
+	pr_info("%s", g_v13_k1_buf);
+}
+
+static ssize_t opd_kexec_read(struct file *file, char __user *buf,
+			     size_t count, loff_t *pos)
+{
+	ssize_t rc = 0;
+
+	(void)file;
+	mutex_lock(&g_lock);
+	if (*pos < 0) {
+		rc = -EINVAL;
+	} else if (count && *pos < g_v13_k1_len) {
+		size_t left = g_v13_k1_len - *pos;
+
+		if (count > left)
+			count = left;
+		if (copy_to_user(buf, g_v13_k1_buf + *pos, count)) {
+			rc = -EFAULT;
+		} else {
+			*pos += count;
+			rc = count;
+		}
+	}
+	mutex_unlock(&g_lock);
+	return rc;
+}
+
+
 static void opd_reset_locked(void)
 {
+	g_v13_k1_len = 0;
 	opd_reset_stage_only_locked();
 	opd_free_harvest_locked();
 }
@@ -799,23 +999,234 @@ static void opd_harvest_sort_pool(u32 n)
 	}
 }
 
-static bool opd_pool_contains_pa(u32 sorted_n, u64 pa)
+/* All three commands share this 272-byte input. Keep the differently
+ * sized output arrays in their native heap buffers, never on the stack. */
+struct opd_harvest_input {
+	u32 max_blocks, min_low4g_blocks, allowed_bank_count, vm_mode;
+	struct opd_kexec_mem_range allowed_banks[OPD_KEXEC_MAX_MEM_BANKS];
+};
+
+static int v13_encode(struct opd_kexec_mem_range_2m *out, u64 base, u64 size)
+{
+	u64 start = base >> 21, len = size >> 21;
+
+	if (!len || ((base | size) & ((2ULL << 20) - 1)) || start + len > 0xffffU)
+		return -ERANGE;
+	out->start_2m = (u16)start;
+	out->len_2m = (u16)len;
+	return 0;
+}
+
+/* Search disjoint intervals, including the second half of order 10 and
+ * order 9 entries which start inside a proposed order 10 allocation. */
+static bool opd_pool_overlaps(u32 sorted_n, u64 pa, u64 size)
 {
 	u32 lo = 0, hi = sorted_n;
 
+	if (!size || pa + size < pa)
+		return true;
 	while (lo < hi) {
 		u32 mid = lo + ((hi - lo) >> 1);
-		u64 mpa = g_harvest_pool[mid].pa;
+		const struct opd_harvest_ent *e = &g_harvest_pool[mid];
 
-		if (mpa == pa)
-			return true;
-		if (mpa < pa)
+		if (pa + size <= e->pa)
+			hi = mid;
+		else if (pa >= e->pa && pa - e->pa >= opd_ent_bytes(e))
 			lo = mid + 1;
 		else
-			hi = mid;
+			return true;
 	}
 	return false;
 }
+
+#ifdef CONFIG_CONTIG_ALLOC
+#define OPD_V13_LOW_MAX_TRIES 16U
+#define OPD_V13_B3_MAX_TRIES 512U
+#define OPD_V13_B3_BUDGET_NS 500000000ULL
+#define OPD_V13_UNIT (2ULL << 20)
+#define OPD_V13_HIGH 0x100000000ULL
+
+enum v13_subpass { V13_GAP2, V13_GAP4, V13_EDGE, V13_SCAN, V13_LOW };
+struct v13_fill {
+	const struct opd_harvest_input *req;
+	struct p0_stats *stats;
+	u32 *pool_n, sorted_n, tries;
+	u64 *cur_bytes, max_bytes, begin;
+	bool *oom_stop;
+};
+
+/* One bit per compact address. g_lock serializes harvests. Never spend
+ * another call on a failed gap during the edge or linear pass. */
+static u8 g_v13_seen[65536U / 8];
+
+static u32 v13_limits(const struct v13_fill *f)
+{
+	return p0_limits(*f->pool_n, *f->cur_bytes, OPD_V13_UNIT, f->max_bytes, 0) |
+	       (*f->oom_stop ? 16U : 0U) | (f->tries >= OPD_V13_B3_MAX_TRIES ? 256U : 0U);
+}
+
+/* True stops the whole low or high sweep. Each subpass reads a frozen
+ * sorted prefix. The bitmap covers appends even within the same sweep. */
+static bool v13_try_half(struct v13_fill *f, enum v13_subpass sub, u64 cand)
+{
+	struct p0_stats *s = f->stats;
+	const bool low = sub == V13_LOW;
+	unsigned long spfn = (unsigned long)(cand >> PAGE_SHIFT);
+	u64 slot = cand >> 21;
+	u8 bit = 1U << (slot & 7);
+	int rc;
+
+	if (v13_limits(f) || (low && s->low_tried >= OPD_V13_LOW_MAX_TRIES))
+		return true;
+	if ((cand & (OPD_V13_UNIT - 1)) || slot >= 0xffffU ||
+	    low != (cand < OPD_V13_HIGH) ||
+	    !opd_range_in_bank_list(f->req->allowed_banks, f->req->allowed_bank_count,
+				    cand, OPD_V13_UNIT) ||
+	    opd_pool_overlaps(f->sorted_n, cand, OPD_V13_UNIT) ||
+	    (g_v13_seen[slot >> 3] & bit))
+		return false;
+	if (low) {
+		s->low_tried++;
+	} else {
+		if (ktime_get_ns() - f->begin >= OPD_V13_B3_BUDGET_NS) {
+			s->stop[P0_B3] |= 512U;
+			return true;
+		}
+		s->b3_tried[sub]++;
+		f->tries++;
+	}
+	g_v13_seen[slot >> 3] |= bit;
+	rc = alloc_contig_range(spfn, spfn + 512, MIGRATE_MOVABLE, GFP_KERNEL | __GFP_NOWARN);
+	p0_contig_result(low ? &s->a : &s->b3, rc);
+	if (rc == -ENOMEM)
+		*f->oom_stop = true;
+	if (!rc) {
+		struct opd_harvest_ent *ent = &g_harvest_pool[(*f->pool_n)++];
+
+		ent->pa = cand;
+		ent->pg = pfn_to_page(spfn);
+		ent->from_contig = 1;
+		ent->order = 9;
+		*f->cur_bytes += OPD_V13_UNIT;
+		if (low) {
+			s->low_ok++;
+		} else {
+			s->b3_ok[sub]++;
+			s->b3_blocks++;
+		}
+	}
+	return v13_limits(f) || (low && s->low_tried >= OPD_V13_LOW_MAX_TRIES);
+}
+
+static bool v13_sweep(struct v13_fill *f, enum v13_subpass sub)
+{
+	const struct opd_harvest_input *req = f->req;
+	u32 i;
+
+	if (v13_limits(f))
+		return true;
+	f->sorted_n = *f->pool_n;
+	opd_harvest_sort_pool(f->sorted_n);
+	if (sub == V13_SCAN) {
+		for (i = 0; i < req->allowed_bank_count; i++) {
+			u64 start = req->allowed_banks[i].base;
+			u64 end = start + req->allowed_banks[i].size;
+			u64 cand = ALIGN(start, OPD_V13_UNIT);
+
+			if (cand < OPD_V13_HIGH)
+				cand = OPD_V13_HIGH;
+			for (; cand + OPD_V13_UNIT <= end; cand += OPD_V13_UNIT)
+				if (v13_try_half(f, sub, cand))
+					return true;
+		}
+		return false;
+	}
+	for (i = 0; i < f->sorted_n; i++) {
+		const struct opd_harvest_ent *e = &g_harvest_pool[i];
+		u64 end = e->pa + opd_ent_bytes(e);
+		u64 gap = sub == V13_GAP4 ? 2 * OPD_V13_UNIT : OPD_V13_UNIT;
+
+		if ((e->pa < OPD_V13_HIGH) != (sub == V13_LOW))
+			continue;
+		if (sub == V13_EDGE) {
+			if ((!i || g_harvest_pool[i - 1].pa + opd_ent_bytes(&g_harvest_pool[i - 1]) < e->pa) &&
+			    v13_try_half(f, sub, e->pa - OPD_V13_UNIT))
+				return true;
+			if ((i + 1 == f->sorted_n || end < g_harvest_pool[i + 1].pa) &&
+			    v13_try_half(f, sub, end))
+				return true;
+			continue;
+		}
+		/* Both neighbors and the complete hole must share one clean bank. */
+		if (i + 1 == f->sorted_n || g_harvest_pool[i + 1].pa != end + gap ||
+		    (sub == V13_LOW && end + gap >= OPD_V13_HIGH) ||
+		    !opd_range_in_bank_list(req->allowed_banks, req->allowed_bank_count,
+					    end - OPD_V13_UNIT, gap + 2 * OPD_V13_UNIT))
+			continue;
+		if (v13_try_half(f, sub, end) ||
+		    (sub == V13_GAP4 && v13_try_half(f, sub, end + OPD_V13_UNIT)))
+			return true;
+	}
+	return false;
+}
+
+static void v13_pass_b3(struct v13_fill *f)
+{
+	struct p0_stats *s = f->stats;
+	enum v13_subpass sub;
+
+	s->stop[P0_B3] = v13_limits(f);
+	if (s->stop[P0_B3])
+		return;
+	f->begin = ktime_get_ns();
+	for (sub = V13_GAP2; sub <= V13_SCAN; sub++)
+		if (v13_sweep(f, sub))
+			break;
+	s->stop[P0_B3] |= v13_limits(f);
+	if (sub > V13_SCAN)
+		s->stop[P0_B3] |= 64U;
+}
+
+static u32 v13_run_end(u32 first, u32 n)
+{
+	u32 i = first + 1;
+
+	while (i < n && g_harvest_pool[i].pa != 0x100000000ULL &&
+	       g_harvest_pool[i].pa == g_harvest_pool[i - 1].pa + opd_ent_bytes(&g_harvest_pool[i - 1]))
+		i++;
+	return i;
+}
+
+/* Append only. The caller scans a fixed, sorted prefix and sorts again
+ * before the next pass. High entries before B2 are order 10. */
+static int v13_try_block(const struct opd_harvest_input *req, struct p0_stats *s,
+			u32 pass, u32 sorted_n, u64 cand, u32 *pool_n, u64 *cur_bytes, u64 max_bytes)
+{
+	const u64 block = 4ULL << 20;
+	unsigned long spfn = (unsigned long)(cand >> PAGE_SHIFT);
+	int rc;
+
+	if (cand < 0x100000000ULL || (cand & (block - 1)) || cand + block < cand ||
+	    *pool_n >= OPD_KEXEC_MAX_HARVEST_BLOCKS || *cur_bytes + block > max_bytes ||
+	    opd_pool_overlaps(sorted_n, cand, block) ||
+	    !opd_range_in_bank_list(req->allowed_banks, req->allowed_bank_count, cand, block))
+		return -EINVAL;
+	s->tried[pass]++;
+	rc = alloc_contig_range(spfn, spfn + 1024, MIGRATE_MOVABLE, GFP_KERNEL | __GFP_NOWARN);
+	p0_contig_result(&s->b0, rc);
+	if (!rc) {
+		struct opd_harvest_ent *ent = &g_harvest_pool[(*pool_n)++];
+
+		ent->pg = pfn_to_page(spfn);
+		ent->pa = cand;
+		ent->from_contig = 1;
+		ent->order = 10;
+		*cur_bytes += block;
+		s->ok[pass]++;
+	}
+	return rc;
+}
+#endif
 
 /*
  * Dynamically harvest 100% HLOS-owned, Gunyah Stage-2-safe 4 MiB RAM blocks
@@ -827,8 +1238,13 @@ static bool opd_pool_contains_pa(u32 sorted_n, u64 pa)
  * cannot be held by any secure pool or lent VM, and Pass D physically reads
  * every 4 KiB page at EL1 before exposing it to the kexec'd kernel's /memory.
  */
-static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
+static int opd_harvest_safe_ram_locked(const struct opd_harvest_input *req,
+				       void *wire, u32 max_extents)
 {
+	struct opd_kexec_harvest_req_v3 *v3 = max_extents == OPD_KEXEC_MAX_HARVEST_EXTENTS_V3 ? wire : NULL;
+	struct opd_kexec_harvest_req_v2 *legacy = v3 ? NULL : wire;
+	u32 out_n = 0;
+	bool oom_stop = false;
 	const u64 blk4m_sz = 4ULL << 20;
 	const u64 blk2m_sz = 2ULL << 20;
 	const u64 low4g_limit = 0x100000000ULL;
@@ -843,6 +1259,13 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 	u32 new_pool_n = 0;
 	u64 proof = 0;
 	u32 i, e, p;
+	struct p0_stats p0 = { .max_ext = max_extents };
+#ifdef CONFIG_CONTIG_ALLOC
+	struct v13_fill fill = {
+		.req = req, .stats = &p0, .pool_n = &pool_n, .cur_bytes = &cur_bytes,
+		.oom_stop = &oom_stop,
+	};
+#endif
 
 	if (cap > 3584U)
 		cap = 3584U;
@@ -851,6 +1274,21 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 		target_low4g = 160U;
 
 	opd_reset_locked();
+	if (v3) {
+		if (!req->allowed_bank_count || req->allowed_bank_count > OPD_KEXEC_MAX_MEM_BANKS)
+			return -EINVAL;
+		for (i = 0; i < req->allowed_bank_count; i++) {
+			const struct opd_kexec_mem_range *b = &req->allowed_banks[i];
+
+			if (!b->size || b->base + b->size < b->base ||
+			    b->base + b->size > (0x10000ULL << 21))
+				return -ERANGE;
+			for (e = 0; e < i; e++)
+				if (opd_ranges_overlap(b->base, b->size, req->allowed_banks[e].base,
+						       req->allowed_banks[e].size))
+					return -EINVAL;
+		}
+	}
 
 	if (!req->vm_mode) {
 		int rc = opd_read_sm8750_gicr_lpi(&g_lpi_info);
@@ -859,13 +1297,19 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 			return rc;
 	}
 
+	p0.begin = p0.last = ktime_get_ns();
+	p0.stop[P0_A] = p0.stop[P0_B0] = p0.stop[P0_B3] = 128U;
 #ifdef CONFIG_CONTIG_ALLOC
+	fill.max_bytes = max_bytes;
+	if (v3)
+		memset(g_v13_seen, 0, sizeof(g_v13_seen));
+
 	/* Pass A: guarantee generous contiguous < 4 GiB DMA/CMA/SWIOTLB/Image RAM */
 	if (req->allowed_bank_count > 0) {
 		u32 k;
 		u32 low4g_got = 0;
 
-		for (k = 0; k < req->allowed_bank_count && k < OPD_KEXEC_MAX_MEM_BANKS; k++) {
+		for (k = 0; k < req->allowed_bank_count && k < OPD_KEXEC_MAX_MEM_BANKS && !oom_stop; k++) {
 			u64 mb = req->allowed_banks[k].base;
 			u64 me = mb + req->allowed_banks[k].size;
 			u64 cand;
@@ -875,17 +1319,26 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 				continue;
 			if (me > low4g_limit)
 				me = low4g_limit;
+			fill.sorted_n = pool_n;
+			opd_harvest_sort_pool(pool_n);
 			cand = ALIGN(mb, blk4m_sz);
 			while (cand + blk4m_sz <= me && low4g_got < target_low4g &&
 			       pool_n < OPD_KEXEC_MAX_HARVEST_BLOCKS && cur_bytes + blk4m_sz <= max_bytes) {
-				if (opd_range_in_bank_list(req->allowed_banks,
+				if (!opd_pool_overlaps(fill.sorted_n, cand, blk4m_sz) &&
+				    opd_range_in_bank_list(req->allowed_banks,
 							   req->allowed_bank_count,
 							   cand, blk4m_sz)) {
 					unsigned long spfn = (unsigned long)(cand >> PAGE_SHIFT);
 
-					if (alloc_contig_range(spfn, spfn + 1024,
+					int p0_rc = alloc_contig_range(spfn, spfn + 1024,
 							       MIGRATE_MOVABLE,
-							       GFP_KERNEL | __GFP_NOWARN) == 0) {
+							       GFP_KERNEL | __GFP_NOWARN);
+					p0_contig_result(&p0.a, p0_rc);
+					if (p0_rc == -ENOMEM) {
+						oom_stop = true;
+						break;
+					}
+					if (p0_rc == 0) {
 						g_harvest_pool[pool_n].pg = pfn_to_page(spfn);
 						g_harvest_pool[pool_n].pa = cand;
 						g_harvest_pool[pool_n].from_contig = 1;
@@ -898,14 +1351,22 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 				cand += blk4m_sz;
 			}
 		}
+		if (v3 && !oom_stop)
+			v13_sweep(&fill, V13_LOW);
+		p0.a_blocks = low4g_got;
+		p0.stop[P0_A] = p0_limits(pool_n, cur_bytes, blk4m_sz, max_bytes, 0) |
+				 (low4g_got >= target_low4g ? 8U : 0U) | (oom_stop ? 16U : 0U);
+		if (!p0.stop[P0_A])
+			p0.stop[P0_A] = 64U;
 	}
 #endif
+	p0_finish(&p0, P0_A);
 
 	/*
 	 * Pass B1: harvest free order-10 (4 MiB) blocks via GFP_NOWAIT (no reclaim,
 	 * no OOM, no shrinkers, no MIGRATE_CMA because __GFP_MOVABLE is NOT set).
 	 */
-	while (pool_n < OPD_KEXEC_MAX_HARVEST_BLOCKS &&
+	while (!oom_stop && pool_n < OPD_KEXEC_MAX_HARVEST_BLOCKS &&
 	       cur_bytes + blk4m_sz <= max_bytes &&
 	       rej_n < OPD_KEXEC_MAX_HARVEST_REJ) {
 		struct page *pg = alloc_pages(GFP_NOWAIT | __GFP_NOWARN | __GFP_NORETRY, 10);
@@ -924,6 +1385,7 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 			cur_bytes += blk4m_sz;
 			ord10_got++;
 		} else {
+			v13_rejected(&p0, pa);
 			g_harvest_rej[rej_n++] = pg;
 		}
 	}
@@ -933,6 +1395,11 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 		g_harvest_rej[i] = NULL;
 	}
 	rej_total += rej_n;
+	p0.b1_rej = rej_n;
+	p0.stop[P0_B1] = p0_limits(pool_n, cur_bytes, blk4m_sz, max_bytes, rej_n);
+	if (!p0.stop[P0_B1])
+		p0.stop[P0_B1] = oom_stop ? 16U : 32U;
+	p0_finish(&p0, P0_B1);
 	rej_n = 0;
 
 #ifdef CONFIG_CONTIG_ALLOC
@@ -943,15 +1410,75 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 	 * unmovable secure heaps), stops immediately on -ENOMEM, and coalesces
 	 * cleanly into large contiguous extents before Pass D EL1 read-proof.
 	 */
-	if (req->allowed_bank_count > 0 &&
+	if (oom_stop)
+		p0.stop[P0_B0] = 16U;
+	if (!oom_stop && req->allowed_bank_count > 0 &&
 	    pool_n < OPD_KEXEC_MAX_HARVEST_BLOCKS &&
 	    cur_bytes + blk4m_sz <= max_bytes) {
 		u32 sorted_n = pool_n;
 		u32 k;
-		bool oom_stop = false;
 
 		if (sorted_n > 1)
 			opd_harvest_sort_pool(sorted_n);
+
+		/* Estimate the high cutoff before B0. At least max_extents-20 high
+		 * slots are available. Reuse Pass C scratch for a histogram
+		 * of run lengths in order-10 blocks, indexed by length - 1. */
+		{
+			u32 cutoff = 1, larger = 0, low = 0, left_len = 0;
+
+			for (i = 0; i < sorted_n; i++)
+				g_harvest_ext[i].count = 0;
+			for (i = 0; i < sorted_n; ) {
+				u32 first = i;
+				u64 base = g_harvest_pool[first].pa;
+
+				i = v13_run_end(first, sorted_n);
+				p0.ext_pre_b0++;
+				if (base >= low4g_limit)
+					g_harvest_ext[i - first - 1].count++;
+				else if (low < 20U)
+					low++;
+			}
+			for (i = sorted_n; i; i--) {
+				larger += g_harvest_ext[i - 1].count;
+				if (larger >= max_extents - low) {
+					cutoff = i;
+					break;
+				}
+			}
+
+			/* Inspect disjoint gaps only in the frozen prefix. Avoid
+			 * spending budget on ties or runs below the cutoff. */
+			for (i = 0; i < sorted_n && !oom_stop &&
+			     pool_n < OPD_KEXEC_MAX_HARVEST_BLOCKS &&
+			     cur_bytes + blk4m_sz <= max_bytes; ) {
+				u32 first = i;
+				u64 base = g_harvest_pool[first].pa;
+				int rc;
+
+				i = v13_run_end(first, sorted_n);
+				if (first && g_harvest_pool[first - 1].pa >= low4g_limit &&
+				    left_len + 1 + (i - first) > cutoff) {
+					const struct opd_harvest_ent *left = &g_harvest_pool[first - 1];
+					u64 start = left->pa + opd_ent_bytes(left);
+
+					if (base > start && base - start == blk4m_sz) {
+						rc = v13_try_block(req, &p0, 0, sorted_n, start, &pool_n,
+								  &cur_bytes, max_bytes);
+						if (rc == -ENOMEM)
+							oom_stop = true;
+						else if (!rc)
+							hi_contig_got++;
+					}
+				}
+				left_len = i - first;
+			}
+		}
+		if (pool_n != sorted_n) {
+			sorted_n = pool_n;
+			opd_harvest_sort_pool(sorted_n);
+		}
 
 		for (k = 0; k < req->allowed_bank_count && k < OPD_KEXEC_MAX_MEM_BANKS && !oom_stop; k++) {
 			u64 mb = req->allowed_banks[k].base;
@@ -962,11 +1489,15 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 				continue;
 			if (mb < low4g_limit)
 				mb = low4g_limit;
+			if (!v3 && sorted_n != pool_n) {
+				sorted_n = pool_n;
+				opd_harvest_sort_pool(sorted_n);
+			}
 			cand = ALIGN(mb, blk4m_sz);
 			while (cand + blk4m_sz <= me &&
 			       pool_n < OPD_KEXEC_MAX_HARVEST_BLOCKS &&
 			       cur_bytes + blk4m_sz <= max_bytes) {
-				if (!opd_pool_contains_pa(sorted_n, cand) &&
+				if (!opd_pool_overlaps(sorted_n, cand, blk4m_sz) &&
 				    opd_range_in_bank_list(req->allowed_banks,
 							   req->allowed_bank_count,
 							   cand, blk4m_sz)) {
@@ -974,6 +1505,7 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 					int crc = alloc_contig_range(spfn, spfn + 1024,
 								     MIGRATE_MOVABLE,
 								     GFP_KERNEL | __GFP_NOWARN);
+					p0_contig_result(&p0.b0, crc);
 					if (crc == 0) {
 						g_harvest_pool[pool_n].pg = pfn_to_page(spfn);
 						g_harvest_pool[pool_n].pa = cand;
@@ -990,14 +1522,19 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 				cand += blk4m_sz;
 			}
 		}
+		p0.stop[P0_B0] = oom_stop ? 16U : 64U;
 	}
+	if (req->allowed_bank_count && !(p0.stop[P0_B0] & 16U) &&
+	    p0_limits(pool_n, cur_bytes, blk4m_sz, max_bytes, 0))
+		p0.stop[P0_B0] = p0_limits(pool_n, cur_bytes, blk4m_sz, max_bytes, 0);
 #endif
+	p0_finish(&p0, P0_B0);
 
 	/*
 	 * Pass B2: harvest remaining free order-9 (2 MiB) buddy blocks to reclaim
 	 * fragmented HLOS RAM left behind after order-10 exhaustion.
 	 */
-	while (pool_n < OPD_KEXEC_MAX_HARVEST_BLOCKS &&
+	while (!oom_stop && pool_n < OPD_KEXEC_MAX_HARVEST_BLOCKS &&
 	       cur_bytes + blk2m_sz <= max_bytes &&
 	       rej_n < OPD_KEXEC_MAX_HARVEST_REJ) {
 		struct page *pg = alloc_pages(GFP_NOWAIT | __GFP_NOWARN | __GFP_NORETRY, 9);
@@ -1026,7 +1563,27 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 	}
 	rej_total += rej_n;
 
+	p0.b2_rej = rej_n;
+	p0.stop[P0_B2] = p0_limits(pool_n, cur_bytes, blk2m_sz, max_bytes, rej_n);
+	if (!p0.stop[P0_B2])
+		p0.stop[P0_B2] = oom_stop ? 16U : 32U;
+#ifdef CONFIG_CONTIG_ALLOC
+	/* A is 4 MiB aligned. Only B2 can expose r2-style odd half-block
+	 * gaps. Recheck here under the SAME 16-call low budget, before B3. */
+	if (v3 && !oom_stop && ord9_got)
+		v13_sweep(&fill, V13_LOW);
+	if (oom_stop)
+		p0.stop[P0_B2] |= 16U;
+#endif
+	p0_finish(&p0, P0_B2);
+#ifdef CONFIG_CONTIG_ALLOC
+	if (v3)
+		v13_pass_b3(&fill);
+#endif
+	if (v3)
+		p0_finish(&p0, P0_B3);
 	if (pool_n == 0) {
+		p0_report(&p0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 		pr_err("OPD-KEXEC-I9: harvest failed (0 blocks, rej=%u)\n", rej_total);
 		return -ENOMEM;
 	}
@@ -1054,7 +1611,7 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 	}
 
 	/* Select up to 20 largest < 4 GiB extents first (by byte size), reserving remaining slots for high RAM */
-	while (kept_low_ext < 20U && kept_ext < OPD_KEXEC_MAX_HARVEST_EXTENTS) {
+	while (kept_low_ext < 20U && kept_ext < max_extents) {
 		int best = -1;
 
 		for (e = 0; e < ext_n; e++) {
@@ -1070,8 +1627,8 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 		kept_ext++;
 	}
 
-	/* Fill remaining extent slots (up to 96 total) with largest extents overall */
-	while (kept_ext < OPD_KEXEC_MAX_HARVEST_EXTENTS) {
+	/* Fill remaining extent slots with largest extents overall */
+	while (kept_ext < max_extents) {
 		int best = -1;
 
 		for (e = 0; e < ext_n; e++) {
@@ -1086,13 +1643,31 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 		kept_ext++;
 	}
 
-	/* Free dropped extents immediately and compact kept blocks + emit sorted extents */
-	req->out_extent_count = 0;
+	/* Validate before any free or compaction. On error reset owns the
+	 * entire original pool, including all order-9 contig allocations. */
+	if (v3) {
+		for (e = 0; e < ext_n; e++) {
+			const struct opd_harvest_ext *ext = &g_harvest_ext[e];
+			struct opd_kexec_mem_range_2m encoded;
+
+			if (v13_encode(&encoded, ext->base, ext->size) ||
+			    (ext->keep && out_n >= max_extents)) {
+				g_harvest_count = pool_n;
+				opd_reset_locked();
+				return -ERANGE;
+			}
+			if (ext->keep)
+				v3->out_extents[out_n++] = encoded;
+		}
+	}
+
+	/* Free dropped extents immediately and compact kept blocks. */
 	for (e = 0; e < ext_n; e++) {
 		u32 s = g_harvest_ext[e].start;
 		u32 c = g_harvest_ext[e].count;
 
 		if (!g_harvest_ext[e].keep) {
+			p0_drop(&p0, g_harvest_ext[e].size);
 			for (i = 0; i < c; i++) {
 				dropped_bytes += opd_ent_bytes(&g_harvest_pool[s + i]);
 				opd_free_harvest_ent(&g_harvest_pool[s + i]);
@@ -1108,11 +1683,14 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 		else
 			high_bytes += g_harvest_ext[e].size;
 
-		req->out_extents[req->out_extent_count].base = g_harvest_ext[e].base;
-		req->out_extents[req->out_extent_count].size = g_harvest_ext[e].size;
-		req->out_extent_count++;
+		if (legacy) {
+			legacy->out_extents[out_n].base = g_harvest_ext[e].base;
+			legacy->out_extents[out_n].size = g_harvest_ext[e].size;
+			out_n++;
+		}
 	}
 	g_harvest_count = new_pool_n;
+	p0_finish(&p0, P0_C);
 
 	/* Pass D: hardware EL1 Stage-2 read-proof across every 4 KiB page of kept extents */
 	for (i = 0; i < g_harvest_count; i++) {
@@ -1126,13 +1704,25 @@ static int opd_harvest_safe_ram_locked(struct opd_kexec_harvest_req *req)
 		}
 	}
 
-	req->out_low4g_blocks = (u32)(low4g_bytes >> 22);
-	req->out_high_blocks = (u32)(high_bytes >> 22);
-	req->out_dropped_blocks = (u32)(dropped_bytes >> 22);
-	req->out_read_proof = proof;
+	p0_finish(&p0, P0_D);
+	p0_report(&p0, ord10_got, hi_contig_got, ord9_got, ext_n, kept_ext,
+		  kept_low_ext, low4g_bytes, high_bytes, dropped_bytes);
+	if (v3) {
+		v3->out_extent_count = out_n;
+		v3->out_low4g_2m = (u32)(low4g_bytes >> 21);
+		v3->out_high_2m = (u32)(high_bytes >> 21);
+		v3->out_dropped_2m = (u32)(dropped_bytes >> 21);
+		v3->out_read_proof = proof;
+	} else {
+		legacy->out_extent_count = out_n;
+		legacy->out_low4g_blocks = (u32)(low4g_bytes >> 22);
+		legacy->out_high_blocks = (u32)(high_bytes >> 22);
+		legacy->out_dropped_blocks = (u32)(dropped_bytes >> 22);
+		legacy->out_read_proof = proof;
+	}
 
 	pr_err("OPD-KEXEC-I9: harvested extents=%u blocks=%u(o10=%u hi_contig=%u o9=%u low4g=%lluMiB high=%lluMiB dropped=%lluMiB rej=%u) total=%lluMiB proof=0x%llx\n",
-	       req->out_extent_count, g_harvest_count, ord10_got, hi_contig_got, ord9_got,
+	       out_n, g_harvest_count, ord10_got, hi_contig_got, ord9_got,
 	       (unsigned long long)(low4g_bytes >> 20), (unsigned long long)(high_bytes >> 20),
 	       (unsigned long long)(dropped_bytes >> 20), rej_total,
 	       (unsigned long long)((low4g_bytes + high_bytes) >> 20), (unsigned long long)proof);
@@ -1779,22 +2369,46 @@ static long opd_kexec_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 			rc = -EFAULT;
 		break;
 	}
-	case OPD_KEXEC_IOC_HARVEST_RAM: {
-		struct opd_kexec_harvest_req *hreq;
+	case OPD_KEXEC_IOC_HARVEST_RAM:
+	case OPD_KEXEC_IOC_HARVEST_RAM_V2:
+	case OPD_KEXEC_IOC_HARVEST_RAM_V3: {
+		const bool v3 = cmd == OPD_KEXEC_IOC_HARVEST_RAM_V3;
+		const bool v2 = cmd == OPD_KEXEC_IOC_HARVEST_RAM_V2;
+		const u32 limit = v3 ? OPD_KEXEC_MAX_HARVEST_EXTENTS_V3 :
+				  v2 ? OPD_KEXEC_MAX_HARVEST_EXTENTS_V2 : OPD_KEXEC_MAX_HARVEST_EXTENTS;
+		const size_t bytes = v3 ? sizeof(struct opd_kexec_harvest_req_v3) :
+				     v2 ? sizeof(struct opd_kexec_harvest_req_v2) :
+					  sizeof(struct opd_kexec_harvest_req);
+		struct opd_harvest_input input;
+		void *hreq;
 
-		hreq = kmalloc(sizeof(*hreq), GFP_KERNEL);
+		_Static_assert(sizeof(struct opd_kexec_harvest_req) == 2088 &&
+			       sizeof(struct opd_kexec_harvest_req_v2) == 3368 &&
+			       sizeof(struct opd_kexec_harvest_req_v3) == 2344, "harvest ABI drift");
+		_Static_assert(__builtin_offsetof(struct opd_kexec_harvest_req, out_extent_count) == sizeof(input) &&
+			       __builtin_offsetof(struct opd_kexec_harvest_req_v2, out_extent_count) == sizeof(input) &&
+			       __builtin_offsetof(struct opd_kexec_harvest_req_v3, out_extent_count) == sizeof(input),
+			       "harvest prefix mismatch");
+		g_v13_k1_len = 0;
+		/* V1 uses the V2 prefix with the shorter V1 copy and extent cap. */
+		if (v3)
+			hreq = kmalloc(sizeof(struct opd_kexec_harvest_req_v3), GFP_KERNEL);
+		else
+			hreq = kmalloc(sizeof(struct opd_kexec_harvest_req_v2), GFP_KERNEL);
 		if (!hreq) {
 			rc = -ENOMEM;
 			break;
 		}
-		if (copy_from_user(hreq, (const void __user *)arg, sizeof(*hreq))) {
-			kfree(hreq);
+		if (copy_from_user(hreq, (const void __user *)arg, bytes)) {
 			rc = -EFAULT;
-			break;
+		} else {
+			memcpy(&input, hreq, sizeof(input));
+			rc = opd_harvest_safe_ram_locked(&input, hreq, limit);
+			if (!rc && copy_to_user((void __user *)arg, hreq, bytes)) {
+				opd_reset_locked();
+				rc = -EFAULT;
+			}
 		}
-		rc = opd_harvest_safe_ram_locked(hreq);
-		if (rc == 0 && copy_to_user((void __user *)arg, hreq, sizeof(*hreq)))
-			rc = -EFAULT;
 		kfree(hreq);
 		break;
 	}
@@ -1808,6 +2422,7 @@ static long opd_kexec_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 
 static const struct file_operations opd_kexec_fops = {
 	.owner = THIS_MODULE,
+	.read = opd_kexec_read,
 	.unlocked_ioctl = opd_kexec_ioctl,
 };
 

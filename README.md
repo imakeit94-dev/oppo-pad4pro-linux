@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/00cc976b-f391-44bf-8361-2baf1e8bddab
 | :--- | :--- | :---: | :--- |
 | **启动方式** | ColorOS 侧 GKI 6.6 Kexec LKM | ✅ 已实机验证 | 零闪存改写 Android 启动链，Ubuntu 点「重启」干净回 ColorOS |
 | **一键切换** | ColorOS 原生 App「切换 Ubuntu」+ 快捷磁贴 | ✅ 已实机验证 | 零权限轻量化 APK（17 KiB），支持无限时日常模式与 10 分钟安全体验模式 |
-| **CPU / 内存** | SM8750P 8 核 + 16 GB LPDDR5X | ✅ 已实机验证 | 8 核 SMP 全开；**v1.1 主动页迁移 Stage-2 安全内存回收器**实测 **9.40 GiB 可用物理 RAM + 4.70 GiB zram**（共 14.1 GiB 有效内存，`9,932 MiB` 收割，0 次 Stage-2 异常） |
+| **CPU / 内存** | SM8750P 8 核 + 16 GB LPDDR5X | ✅ 已实机验证 | 8 核 SMP 全开；**v1.3 紧凑 512 段 + 有界 2 MiB `Pass B3` 内存回收器**实测 **100% 预算利用率（`10,080 MiB` 收割、`0 MiB` 丢弃）**，Ubuntu 可用物理 RAM 达 **9.55 GiB（`10,013,924 kB` / `9.6Gi`）+ 4.80 GiB zram**（共 14.4 GiB 有效内存）；高碎片态（353 段）亦零丢弃稳拿 `9.11 GiB` + 恢复 `32 MiB CMA` |
 | **存储** | UFS 4.0（512 GB） | ✅ 已实机验证 | 独立 `PARTLABEL=linux_rootfs`（ext4）分区，udev 自动隐藏 Android 分区防误操作 |
 | **显示** | 13.2" 3392×2400 @ 120Hz CSOT XN242 DSI + 双 KTZ8868 背光 | ✅ 已实机验证 | 120Hz 流畅显示，支持亮度平滑调节与开机默认背光初始化 |
 | **GPU** | Adreno 830 v2（Mesa 26.2.6 + MSM DRM） | ✅ 已实机验证 | OpenGL ES 3.2 / Vulkan 硬件加速；`retire_poll_ms=1` 消除帧同步卡顿（`glFinish` p50 `~1.18 ms`） |

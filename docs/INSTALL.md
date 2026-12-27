@@ -66,6 +66,8 @@ bash kexec/build-kexec.sh
 KDIR=/path/to/android16-gki66-out LLVM=1 bash kexec/build-kexec.sh
 ```
 
+> 💡 **v1.3 版本化 ABI 提示**：`opd_kexec_load` 使用 `OPD_KEXEC_IOC_HARVEST_RAM_V3`（512 段紧凑接口），请务必**成对部署**同一版本编译出的 `opd_kexec_gki66.ko` 与 `opd_kexec_load`（若模块版本过旧会明确报 ABI mismatch 并安全中止）。同时编译模块时请确保 `KDIR` 的 `Module.symvers` 包含 `ktime_get` 符号版本（`kernel/time/timekeeping.o`）。
+
 将以下文件推送到 ColorOS 侧 `/data/adb/opd-ubuntu/`：
 - `boot-ubuntu.sh`（`chmod 755`）
 - `opd_kexec_gki66.ko`

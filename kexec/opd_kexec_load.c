@@ -24,6 +24,124 @@
 #include <unistd.h>
 
 #include "opd_kexec_gki66_uapi.h"
+/* SPDX-License-Identifier: GPL-2.0-only
+ * Isolated diagnostic loader only. Fixed, read-only sources. No heap or
+ * sleeps here. Timestamps share CLOCK_MONOTONIC with the kernel observer.
+ */
+#include <time.h>
+
+static void p0_sample(const char *phase)
+{
+	int saved = errno;
+	char buf[4096];
+	long long total = -1, avail = -1, free_kb = -1, some = -1, full = -1;
+	struct timespec ts;
+	unsigned long long when = 0;
+	const char *files[] = {"/proc/meminfo", "/proc/pressure/memory"};
+
+	for (unsigned int i = 0; i < 2; ++i) {
+		int fd = open(files[i], O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		ssize_t n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (n <= 0)
+			continue;
+		buf[n] = '\0';
+		char *line = buf, *end;
+		while ((end = strchr(line, '\n')) != NULL) {
+			long long v;
+			char *field;
+			*end = '\0';
+			if (sscanf(line, "MemTotal: %lld kB", &v) == 1)
+				total = v;
+			else if (sscanf(line, "MemFree: %lld kB", &v) == 1)
+				free_kb = v;
+			else if (sscanf(line, "MemAvailable: %lld kB", &v) == 1)
+				avail = v;
+			else if ((field = strstr(line, " total=")) &&
+				 sscanf(field, " total=%lld", &v) == 1) {
+				if (!strncmp(line, "some ", 5))
+					some = v;
+				if (!strncmp(line, "full ", 5))
+					full = v;
+			}
+			line = end + 1;
+		}
+	}
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+		when = (unsigned long long)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+	printf("OPD-P0-M1 %s ns=%llu kib=%lld,%lld,%lld psi_us=%lld,%lld\n",
+	       phase, when, total, free_kb, avail, some, full);
+	fflush(stdout);
+	errno = saved;
+}
+
+/* Check the complete fixed grammar before forwarding any bytes. */
+static int v13_complete(const char *buf, size_t len)
+{
+	static const struct { const char *key; unsigned int count; } fields[] = {
+		{"OPD-V13-K1 t=", 2}, {" ns=", 7}, {" blocks=", 5}, {" rej=", 2},
+		{" err=", 9}, {" stop=", 5}, {" ext=", 3}, {" bytes=", 3},
+		{" drop=", 8}, {" br1=", 2}, {" br2=", 2}, {" edge=", 2},
+		{" ext_pre_b0=", 1}, {" max_ext=", 1}, {" rej_band=", 4},
+		{" low_br2=", 2}, {" b3_sub=", 8}
+	};
+	size_t pos = 0;
+
+	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+		size_t n = strlen(fields[i].key);
+
+		if (len - pos < n || memcmp(buf + pos, fields[i].key, n))
+			return 0;
+		pos += n;
+		for (unsigned int j = 0; j < fields[i].count; j++) {
+			size_t first;
+
+			if (j && (pos == len || buf[pos++] != ','))
+				return 0;
+			first = pos;
+			while (pos < len && buf[pos] >= '0' && buf[pos] <= '9')
+				pos++;
+			if (pos == first || pos - first > 20 ||
+			    (pos - first == 20 && memcmp(buf + first, "18446744073709551615", 20) > 0))
+				return 0;
+		}
+	}
+	return pos + 1 == len && buf[pos] == '\n';
+}
+
+/* Only ioctls precede this on the fresh O_RDWR fd. A non-seekable misc
+ * device may reject pread; plain read then starts at f_pos == 0. */
+static int v13_capture(int fd)
+{
+	char buf[768];
+	size_t used = 0;
+	int positional = 1;
+
+	while (used < sizeof(buf)) {
+		ssize_t n = positional ?
+			pread(fd, buf + used, sizeof(buf) - used, (off_t)used) :
+			read(fd, buf + used, sizeof(buf) - used);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0 && positional && !used && errno == ESPIPE) {
+			positional = 0;
+			continue;
+		}
+		if (n <= 0)
+			return -1;
+		used += (size_t)n;
+		if (buf[used - 1] == '\n') {
+			if (used >= sizeof(buf) || !v13_complete(buf, used))
+				return -1;
+			return fwrite(buf, 1, used, stdout) == used && fflush(stdout) == 0 ? 0 : -1;
+		}
+	}
+	return -1;
+}
+
 
 static uint8_t *slurp_file(const char *path, size_t *out_len)
 {
@@ -207,7 +325,7 @@ static int fdt_replace_memory_reg(uint8_t **dtb_p, size_t *len_p,
 	uint8_t *dtb = *dtb_p;
 	size_t len = *len_p;
 
-	if (!count || count > OPD_KEXEC_MAX_HARVEST_EXTENTS)
+	if (!count || count > OPD_KEXEC_MAX_HARVEST_EXTENTS_V3)
 		return -1;
 	if (len < 40 || read_be32(dtb) != 0xd00dfeedU)
 		return -1;
@@ -346,14 +464,14 @@ static uint32_t fdt_extract_clean_mem_banks(const uint8_t *dtb, size_t len,
 					    struct opd_kexec_mem_range *out,
 					    uint32_t max_out)
 {
-	if (len < 40 || read_be32(dtb) != 0xd00dfeedU)
+	if (len > OPD_KEXEC_MAX_DTB_BYTES || len < 40 || read_be32(dtb) != 0xd00dfeedU)
 		return 0;
 	uint32_t totalsize = read_be32(dtb + 4);
 	uint32_t off_struct = read_be32(dtb + 8);
 	uint32_t off_strings = read_be32(dtb + 12);
 	uint32_t sz_strings = read_be32(dtb + 32);
 	uint32_t sz_struct = read_be32(dtb + 36);
-	if (totalsize > len || off_struct + sz_struct > totalsize || off_strings + sz_strings > totalsize)
+	if (totalsize > len || (uint64_t)off_struct + sz_struct > totalsize || (uint64_t)off_strings + sz_strings > totalsize)
 		return 0;
 
 	struct opd_kexec_mem_range raw_banks[32];
@@ -362,7 +480,7 @@ static uint32_t fdt_extract_clean_mem_banks(const uint8_t *dtb, size_t len,
 	uint32_t rsv_n = 0;
 
 	uint32_t pos = off_struct, end = off_struct + sz_struct;
-	int depth = 0;
+	int depth = 0, complete = 0;
 	int in_mem = 0;
 	int in_rsv_root = 0;
 	int in_rsv_child = 0;
@@ -373,6 +491,8 @@ static uint32_t fdt_extract_clean_mem_banks(const uint8_t *dtb, size_t len,
 		if (tok == 1) { /* FDT_BEGIN_NODE */
 			const char *name = (const char *)(dtb + pos);
 			size_t nlen = strnlen(name, end - pos);
+			if (nlen == end - pos)
+				return 0;
 			pos = (pos + (uint32_t)nlen + 1U + 3U) & ~3U;
 			depth++;
 			if (depth == 2) {
@@ -389,33 +509,42 @@ static uint32_t fdt_extract_clean_mem_banks(const uint8_t *dtb, size_t len,
 				in_mem = 0;
 				in_rsv_root = 0;
 			}
-			if (depth > 0)
-				depth--;
+			if (!depth)
+				return 0;
+			depth--;
 		} else if (tok == 3) { /* FDT_PROP */
 			if (pos + 8 > end)
 				break;
 			uint32_t plen = read_be32(dtb + pos);
 			uint32_t noff = read_be32(dtb + pos + 4);
 			pos += 8;
-			if (pos + plen > end || noff >= sz_strings)
+			if (plen > end - pos || noff >= sz_strings ||
+			    !memchr(dtb + off_strings + noff, 0, sz_strings - noff))
 				break;
 			const char *k = (const char *)(dtb + off_strings + noff);
-			if (strcmp(k, "reg") == 0 && (plen % 16U) == 0) {
+			if (strcmp(k, "reg") == 0) {
+				if (((depth == 2 && in_mem) || (depth == 3 && in_rsv_child)) &&
+				    (plen % 16U))
+					return 0;
 				if (depth == 2 && in_mem) {
-					for (uint32_t o = 0; o < plen && raw_n < 32; o += 16) {
+					for (uint32_t o = 0; o < plen; o += 16) {
 						uint64_t b = read_be64(dtb + pos + o);
 						uint64_t s = read_be64(dtb + pos + o + 8);
 						if (s > 0) {
+							if (raw_n >= 32 || b + s < b)
+								goto overflow;
 							raw_banks[raw_n].base = b;
 							raw_banks[raw_n].size = s;
 							raw_n++;
 						}
 					}
 				} else if (depth == 3 && in_rsv_child) {
-					for (uint32_t o = 0; o < plen && rsv_n < 64; o += 16) {
+					for (uint32_t o = 0; o < plen; o += 16) {
 						uint64_t b = read_be64(dtb + pos + o);
 						uint64_t s = read_be64(dtb + pos + o + 8);
 						if (s > 0) {
+							if (rsv_n >= 64 || b + s < b)
+								goto overflow;
 							rsv_holes[rsv_n].base = b;
 							rsv_holes[rsv_n].size = s;
 							rsv_n++;
@@ -427,15 +556,19 @@ static uint32_t fdt_extract_clean_mem_banks(const uint8_t *dtb, size_t len,
 		} else if (tok == 4) {
 			continue;
 		} else if (tok == 9) {
+			complete = !depth;
 			break;
 		} else {
 			break;
 		}
 	}
 
+	if (!complete)
+		return 0;
+
 	/* Subtract any overlapping /reserved-memory holes from raw_banks */
 	struct opd_kexec_mem_range cur[64];
-	uint32_t cur_n = raw_n < 64 ? raw_n : 64;
+	uint32_t cur_n = raw_n;
 	memcpy(cur, raw_banks, cur_n * sizeof(cur[0]));
 
 	for (uint32_t h = 0; h < rsv_n; h++) {
@@ -448,15 +581,20 @@ static uint32_t fdt_extract_clean_mem_banks(const uint8_t *dtb, size_t len,
 			uint64_t b = cur[i].base;
 			uint64_t e = b + cur[i].size;
 			if (he <= b || hb >= e) {
-				if (nxt_n < 64)
-					nxt[nxt_n++] = cur[i];
+				if (nxt_n >= 64)
+					goto overflow;
+				nxt[nxt_n++] = cur[i];
 			} else {
-				if (hb > b && nxt_n < 64) {
+				if (hb > b) {
+					if (nxt_n >= 64)
+						goto overflow;
 					nxt[nxt_n].base = b;
 					nxt[nxt_n].size = hb - b;
 					nxt_n++;
 				}
-				if (he < e && nxt_n < 64) {
+				if (he < e) {
+					if (nxt_n >= 64)
+						goto overflow;
 					nxt[nxt_n].base = he;
 					nxt[nxt_n].size = e - he;
 					nxt_n++;
@@ -467,7 +605,7 @@ static uint32_t fdt_extract_clean_mem_banks(const uint8_t *dtb, size_t len,
 		memcpy(cur, nxt, cur_n * sizeof(cur[0]));
 	}
 
-	/* Sort largest banks first so high/clean large banks fit in max_out */
+	/* Preserve the original largest-first traversal. Never truncate. */
 	for (uint32_t i = 0; i < cur_n; i++) {
 		for (uint32_t j = i + 1; j < cur_n; j++) {
 			if (cur[j].size > cur[i].size) {
@@ -478,9 +616,14 @@ static uint32_t fdt_extract_clean_mem_banks(const uint8_t *dtb, size_t len,
 		}
 	}
 
-	uint32_t out_n = cur_n < max_out ? cur_n : max_out;
-	memcpy(out, cur, out_n * sizeof(out[0]));
-	return out_n;
+	if (cur_n > max_out)
+		goto overflow;
+	memcpy(out, cur, cur_n * sizeof(out[0]));
+	return cur_n;
+
+overflow:
+	fprintf(stderr, "OPD-KEXEC-LOAD: DTB bank/range overflow, refusing partial list\n");
+	return 0;
 }
 
 static uint32_t pick_fresh_nonce(void)
@@ -566,6 +709,42 @@ static void offline_secondary_cpus_psci(void)
 	}
 }
 
+/* Decode into the stager's scratch array only. Never rewrite the DTB
+ * until every entry and both kept totals agree with the original policy. */
+static int v13_decode(const struct opd_kexec_harvest_req_v3 *h,
+		      const struct opd_kexec_stage_req *stage, struct opd_kexec_mem_range *out)
+{
+	uint32_t prev = 0, low = 0, high = 0;
+
+	if (!h->out_extent_count || h->out_extent_count > OPD_KEXEC_MAX_HARVEST_EXTENTS_V3)
+		return -1;
+	for (uint32_t i = 0; i < h->out_extent_count; i++) {
+		uint32_t start = h->out_extents[i].start_2m, n = h->out_extents[i].len_2m;
+		uint64_t pa = (uint64_t)start << 21, bytes = (uint64_t)n << 21;
+		uint32_t j;
+
+		if (!n || start < prev || start + n > 0xffffU ||
+		    (start < 2048U && start + n > 2048U))
+			return -1;
+		for (j = 0; j < stage->mem_bank_count; j++) {
+			const struct opd_kexec_mem_range *b = &stage->mem_banks[j];
+
+			if (pa >= b->base && bytes <= b->size && pa - b->base <= b->size - bytes)
+				break;
+		}
+		if (j == stage->mem_bank_count)
+			return -1;
+		prev = start + n;
+		if (start < 2048U)
+			low += n;
+		else
+			high += n;
+		out[i] = (struct opd_kexec_mem_range){pa, bytes};
+	}
+	return low == h->out_low4g_2m && high == h->out_high_2m &&
+	       h->out_dropped_2m <= 7168U && low + high + h->out_dropped_2m <= 7168U ? 0 : -1;
+}
+
 int main(int argc, char **argv)
 {
 	const char *img_path = NULL;
@@ -583,7 +762,7 @@ int main(int argc, char **argv)
 	int do_reboot_shell = 0;
 	struct opd_kexec_mem_range test_rsv[OPD_KEXEC_MAX_LPI_RANGES];
 	uint32_t test_rsv_n = 0;
-	struct opd_kexec_mem_range test_mem[OPD_KEXEC_MAX_HARVEST_EXTENTS];
+	struct opd_kexec_mem_range ranges[OPD_KEXEC_MAX_HARVEST_EXTENTS_V3];
 	uint32_t test_mem_n = 0;
 	int fd;
 
@@ -626,12 +805,12 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[i], "--test-replace-mem") && i + 1 < argc) {
 			const char *spec = argv[++i];
 			const char *colon = strchr(spec, ':');
-			if (!colon || test_mem_n >= OPD_KEXEC_MAX_HARVEST_EXTENTS) {
+			if (!colon || test_mem_n >= OPD_KEXEC_MAX_HARVEST_EXTENTS_V3) {
 				fprintf(stderr, "bad --test-replace-mem spec: %s\n", spec);
 				return 2;
 			}
-			test_mem[test_mem_n].base = strtoull(spec, NULL, 0);
-			test_mem[test_mem_n].size = strtoull(colon + 1, NULL, 0);
+			ranges[test_mem_n].base = strtoull(spec, NULL, 0);
+			ranges[test_mem_n].size = strtoull(colon + 1, NULL, 0);
 			test_mem_n++;
 		} else if (!strcmp(argv[i], "--dump-patched-dtb") && i + 1 < argc) {
 			dump_dtb_path = argv[++i];
@@ -659,7 +838,7 @@ int main(int argc, char **argv)
 		}
 		int replaced = 0;
 		if (test_mem_n > 0) {
-			replaced = fdt_replace_memory_reg(&dtb, &dtb_len, test_mem, test_mem_n);
+			replaced = fdt_replace_memory_reg(&dtb, &dtb_len, ranges, test_mem_n);
 			if (replaced < 0) {
 				fprintf(stderr, "OPD-KEXEC-LOAD: fdt_replace_memory_reg failed\n");
 				free(dtb);
@@ -790,14 +969,29 @@ int main(int argc, char **argv)
 	if (!nonce)
 		nonce = pick_fresh_nonce();
 
+	struct opd_kexec_stage_req req;
+	memset(&req, 0, sizeof(req));
+	/* STAGE and HARVEST use the same original clean banks. The rewritten
+	 * memory list describes owned extents, not the allocation policy. */
+	if (auto_alloc) {
+		req.mem_bank_count = fdt_extract_clean_mem_banks(dtb, dtb_len, req.mem_banks,
+								 OPD_KEXEC_MAX_MEM_BANKS);
+		if (!req.mem_bank_count) {
+			fprintf(stderr, "OPD-KEXEC-LOAD: invalid original DTB banks\n");
+			free(img);
+			free(dtb);
+			close(fd);
+			return 1;
+		}
+	}
 	if (harvest_ram) {
-		struct opd_kexec_harvest_req hreq;
+		struct opd_kexec_harvest_req_v3 hreq;
 		uint64_t total_mb = 0, free_mb = 0, avail_mb = 0, budget_mb = 0, headroom_mb;
 
 		memset(&hreq, 0, sizeof(hreq));
 		hreq.vm_mode = vm_mode;
-		hreq.allowed_bank_count = fdt_extract_clean_mem_banks(
-			dtb, dtb_len, hreq.allowed_banks, OPD_KEXEC_MAX_MEM_BANKS);
+		hreq.allowed_bank_count = req.mem_bank_count;
+		memcpy(hreq.allowed_banks, req.mem_banks, sizeof(req.mem_banks));
 		read_meminfo_mb(&total_mb, &free_mb, &avail_mb);
 		budget_mb = avail_mb > free_mb ? avail_mb : free_mb;
 		headroom_mb = (vm_mode || total_mb < 2048ULL) ? 256ULL : 640ULL;
@@ -815,32 +1009,45 @@ int main(int argc, char **argv)
 		       hreq.max_blocks, hreq.min_low4g_blocks, hreq.allowed_bank_count);
 		fflush(stdout);
 
-		if (ioctl(fd, OPD_KEXEC_IOC_HARVEST_RAM, &hreq) != 0) {
-			perror("OPD_KEXEC_IOC_HARVEST_RAM");
+		p0_sample("before");
+		if (ioctl(fd, OPD_KEXEC_IOC_HARVEST_RAM_V3, &hreq) != 0) {
+			int saved = errno;
+			p0_sample("failed");
+			if (saved == ENOTTY) {
+				fprintf(stderr, "V13 ABI mismatch: module lacks HARVEST_RAM_V3, no fallback\n");
+			} else {
+				(void)v13_capture(fd);
+				errno = saved;
+				perror("OPD_KEXEC_IOC_HARVEST_RAM_V3");
+			}
 			free(img);
 			free(dtb);
 			close(fd);
 			return 1;
 		}
-		uint64_t low4g_mb = 0, high_mb = 0;
-		for (uint32_t i = 0; i < hreq.out_extent_count; i++) {
-			if (hreq.out_extents[i].base < 0x100000000ULL)
-				low4g_mb += hreq.out_extents[i].size >> 20;
-			else
-				high_mb += hreq.out_extents[i].size >> 20;
+		p0_sample("after");
+		if (v13_capture(fd) || v13_decode(&hreq, &req, ranges)) {
+			fprintf(stderr, "OPD-KEXEC-LOAD: incomplete V13 telemetry or invalid compact extents, aborting\n");
+			if (ioctl(fd, OPD_KEXEC_IOC_UNARM) != 0)
+				perror("OPD_KEXEC_IOC_UNARM");
+			free(img);
+			free(dtb);
+			close(fd);
+			return 1;
 		}
+		uint64_t low4g_mb = hreq.out_low4g_2m * 2ULL, high_mb = hreq.out_high_2m * 2ULL;
 		printf("OPD-KEXEC-LOAD: harvested %u extents: low4g=%lluMiB high=%lluMiB total=%lluMiB dropped=%uMiB proof=0x%llx\n",
 		       hreq.out_extent_count,
 		       (unsigned long long)low4g_mb, (unsigned long long)high_mb,
 		       (unsigned long long)(low4g_mb + high_mb),
-		       hreq.out_dropped_blocks * 4U, (unsigned long long)hreq.out_read_proof);
+		       hreq.out_dropped_2m * 2U, (unsigned long long)hreq.out_read_proof);
 		for (uint32_t i = 0; i < hreq.out_extent_count; i++) {
 			printf("  SAFE[%u]: 0x%llx..0x%llx (%llu MiB)\n",
-			       i, (unsigned long long)hreq.out_extents[i].base,
-			       (unsigned long long)(hreq.out_extents[i].base + hreq.out_extents[i].size),
-			       (unsigned long long)(hreq.out_extents[i].size >> 20));
+			       i, (unsigned long long)ranges[i].base,
+			       (unsigned long long)(ranges[i].base + ranges[i].size),
+			       (unsigned long long)(ranges[i].size >> 20));
 		}
-		if (fdt_replace_memory_reg(&dtb, &dtb_len, hreq.out_extents, hreq.out_extent_count) < 0) {
+		if (fdt_replace_memory_reg(&dtb, &dtb_len, ranges, hreq.out_extent_count) < 0) {
 			fprintf(stderr, "OPD-KEXEC-LOAD: failed to rewrite DTB /memory/reg\n");
 			(void)ioctl(fd, OPD_KEXEC_IOC_UNARM);
 			free(img);
@@ -853,8 +1060,6 @@ int main(int argc, char **argv)
 		fflush(stdout);
 	}
 
-	struct opd_kexec_stage_req req;
-	memset(&req, 0, sizeof(req));
 	req.img_uaddr = (uint64_t)(uintptr_t)img;
 	req.img_size = (uint64_t)img_len;
 	req.dtb_uaddr = (uint64_t)(uintptr_t)dtb;
@@ -866,8 +1071,6 @@ int main(int argc, char **argv)
 	req.vm_mode = vm_mode;
 	req.nonce = nonce;
 	if (auto_alloc) {
-		req.mem_bank_count = fdt_extract_clean_mem_banks(dtb, dtb_len, req.mem_banks,
-								 OPD_KEXEC_MAX_MEM_BANKS);
 		printf("OPD-KEXEC-LOAD: auto-alloc enabled, extracted %u clean DTB /memory banks\n",
 		       req.mem_bank_count);
 		for (uint32_t i = 0; i < req.mem_bank_count; i++) {
@@ -875,14 +1078,6 @@ int main(int argc, char **argv)
 			       i, (unsigned long long)req.mem_banks[i].base,
 			       (unsigned long long)(req.mem_banks[i].base + req.mem_banks[i].size),
 			       (double)req.mem_banks[i].size / (1024.0 * 1024.0));
-		}
-		if (req.mem_bank_count == 0) {
-			fprintf(stderr, "OPD-KEXEC-LOAD: failed to parse /memory banks from DTB\n");
-			(void)ioctl(fd, OPD_KEXEC_IOC_UNARM);
-			free(img);
-			free(dtb);
-			close(fd);
-			return 1;
 		}
 	}
 

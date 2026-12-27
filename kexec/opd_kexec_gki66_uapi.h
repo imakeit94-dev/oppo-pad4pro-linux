@@ -72,6 +72,46 @@ struct opd_kexec_harvest_req {
 	struct opd_kexec_mem_range out_extents[OPD_KEXEC_MAX_HARVEST_EXTENTS];
 };
 
+/* V2 extends only the trailing array. V1 keeps its original wire size. */
+#define OPD_KEXEC_MAX_HARVEST_EXTENTS_V2 192U
+struct opd_kexec_harvest_req_v2 {
+	u32 max_blocks;            /* IN: max 4 MiB blocks to harvest (0 = default 2048) */
+	u32 min_low4g_blocks;      /* IN: target < 4 GiB 4 MiB blocks via alloc_contig_range */
+	u32 allowed_bank_count;    /* IN: clean /proc/iomem banks from input DTB */
+	u32 vm_mode;               /* IN: 1=VM mode (skip SM8750 GICR LPI probe) */
+	struct opd_kexec_mem_range allowed_banks[OPD_KEXEC_MAX_MEM_BANKS];
+	u32 out_extent_count;      /* OUT: merged contiguous (base, size) extents */
+	u32 out_low4g_blocks;      /* OUT: kept 4 MiB blocks < 4 GiB */
+	u32 out_high_blocks;       /* OUT: kept 4 MiB blocks >= 4 GiB */
+	u32 out_dropped_blocks;    /* OUT: blocks freed (excess extents) */
+	u64 out_read_proof;        /* OUT: XOR checksum across every 4 KiB page read at EL1 */
+	struct opd_kexec_mem_range out_extents[OPD_KEXEC_MAX_HARVEST_EXTENTS_V2];
+};
+
+/* V3 shares the input prefix. Addresses, lengths and totals use 2 MiB units. */
+#ifndef __KERNEL__
+typedef uint16_t u16;
+#endif
+#define OPD_KEXEC_MAX_HARVEST_EXTENTS_V3 512U
+struct opd_kexec_mem_range_2m {
+	u16 start_2m;
+	u16 len_2m;
+};
+
+struct opd_kexec_harvest_req_v3 {
+	u32 max_blocks;          /* IN: 4 MiB, unchanged */
+	u32 min_low4g_blocks;    /* IN: 4 MiB, unchanged */
+	u32 allowed_bank_count;
+	u32 vm_mode;
+	struct opd_kexec_mem_range allowed_banks[OPD_KEXEC_MAX_MEM_BANKS];
+	u32 out_extent_count;
+	u32 out_low4g_2m;
+	u32 out_high_2m;
+	u32 out_dropped_2m;
+	u64 out_read_proof;
+	struct opd_kexec_mem_range_2m out_extents[OPD_KEXEC_MAX_HARVEST_EXTENTS_V3];
+};
+
 struct opd_kexec_stage_req {
 	u64 img_uaddr;
 	u64 img_size;
@@ -121,6 +161,8 @@ struct opd_kexec_tramp_args {
 #define OPD_KEXEC_IOC_UNARM        _IO(OPD_KEXEC_IOC_MAGIC, 2)
 #define OPD_KEXEC_IOC_GET_GICR_LPI _IOR(OPD_KEXEC_IOC_MAGIC, 3, struct opd_kexec_gicr_lpi_info)
 #define OPD_KEXEC_IOC_HARVEST_RAM  _IOWR(OPD_KEXEC_IOC_MAGIC, 4, struct opd_kexec_harvest_req)
+#define OPD_KEXEC_IOC_HARVEST_RAM_V2 _IOWR(OPD_KEXEC_IOC_MAGIC, 5, struct opd_kexec_harvest_req_v2)
+#define OPD_KEXEC_IOC_HARVEST_RAM_V3 _IOWR(OPD_KEXEC_IOC_MAGIC, 6, struct opd_kexec_harvest_req_v3)
 
 #ifdef __KERNEL__
 extern const u8 opd_kexec_tramp_start[];

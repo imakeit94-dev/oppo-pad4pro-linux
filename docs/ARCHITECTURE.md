@@ -25,16 +25,21 @@ OPPO Pad 4 Pro（国行 C.35）的早期 Fastboot 通信受限且原厂 `fastboo
 ### 问题现象
 SM8750 运行在 Qualcomm Gunyah EL2 Hypervisor 之下，ColorOS 运行期间会通过 `hyp_assign` / `qcom_dma_heaps` 将部分物理内存划归 TrustZone / 保护 VM（在 HLOS EL1 的 Stage-2 页表中被取消映射）。如果 Linux 直接使用静态 `/proc/iomem` 里的全量 RAM，访问到这些「Stage-2 空洞」时会瞬间触发不可恢复的 **Synchronous External Abort**。
 
-### 解决方案（v1.1 主动页迁移扩容架构）
+### 解决方案（v1.3 紧凑 512 段 + 有界 2 MiB `Pass B3` 扩容架构）
 - **ColorOS 侧零闪存轻量清理（`boot-ubuntu.sh`）**：Kexec 前先执行 `am kill-all` 释放闲置 Android 后台缓存进程，再触发 `drop_caches=3` 与 `compact_memory=1` 整理高阶页块（全程零闪存写）；
-- **预算模型升级（`opd_kexec_load.c`）**：从旧版保守的 `MemFree - 1024 MiB` 升级为基于 **`MemAvailable - 640 MiB`** 核算安全回收上限；
-- **四阶段零假设回收（`opd_kexec_gki66_main.c`，零新增 GKI KMI 符号）**：
-  1. **Pass A**：优先在 `< 4 GiB` 安全区通过 `alloc_contig_range` 保留连续低址块（供 `Image`、DTB、DMA32 与 PSCI bounce 使用）；
-  2. **Pass B1**：`alloc_pages(GFP_NOWAIT, order=10)` 毫秒级瞬收所有已空闲的 4 MiB 连续块；
-  3. **Pass B0（v1.1 新增）**：对 `>= 4 GiB` 的干净 `allowed_banks`（避开 `/reserved-memory` 与 GICR LPI）以 4 MiB 步进调用 `alloc_contig_range(..., MIGRATE_MOVABLE, GFP_KERNEL | __GFP_NOWARN)` 主动迁移碎片页与页缓存，遇 `-ENOMEM` 立即安全收敛，合并为数 GB 级超大连续段（实测单段可达 `3,760 MiB` + `1,776 MiB`）；
-  4. **Pass B2 + Pass D**：补收 `order=9`（2 MiB）块后，在关中断前对**每一个保留页（每 4 KiB）执行真实 EL1 硬件物理读取校验**（`proof=0x0` 确认 100% 位于 HLOS Stage-2 映射内），最终重写至 DTB `/memory/reg`（最多 112 段，含最多 20 段 `< 4 GiB`）；
+- **安全预算与白名单边界（`opd_kexec_load.c`）**：维持 **`MemAvailable - 640 MiB`** 安全余量与原厂干净 12 个 `allowed_banks`（绝不触碰 `/reserved-memory`、GICR LPI 或 `0x8c0000000–0x900000000` 历史 Stage-2 故障带），并在改写 DTB 前一次性提取并锁定原始允许区，修复旧版二次解析截断问题；
+- **版本化 V3 紧凑 UAPI（512 段仅 2,344 字节）**：核验 Linux 7.4 D1（`CONFIG_EFI` + `CONFIG_ARM_GIC_V3_ITS`）的 `memblock.memory.max = 1,024`、`memblock.reserved.max = 137`（512 段下扩容前 `reserved` 保守上界 `≤29 / 137`）。保留 V1（112 段）/ V2（192 段）向后兼容，新增 V3（`OPD_KEXEC_IOC_HARVEST_RAM_V3`）采用 2 MiB 紧凑编码 `{u16 start_2m; u16 len_2m;}` 将 512 段控制在单个 4 KiB 页内，彻底消除碎片态下 Pass C 的数百 MiB 截断丢弃；
+- **五阶段回收 + 2 MiB pageblock 适配（`opd_kexec_gki66_main.c`，仅新增经 C.35 `system_dlkm.img` CRC 核验的 `ktime_get`）**：
+  1. **Pass A + 低址 2M 补洞**：在 `< 4 GiB` 安全区通过 `alloc_contig_range` 保留连续低址块（供 `Image`、DTB、DMA32/CMA/SWIOTLB 与 PSCI bounce），并在 A 末 / B2 后共享 16 次额度填补低址精确 2 MiB 孔；
+  2. **Pass B1**：`alloc_pages(GFP_NOWAIT, order=10)` 毫秒级瞬收所有已空闲 4 MiB 连续块（带脱敏地址带拒绝统计 `rej_band`）；
+  3. **Pass B0（`Bridge1-cutoff` + 线性扫描）**：先优先桥接合并后严格高于门槛的 4 MiB 高址空隙，再线性扫描 `>= 4 GiB` 允许区，遇 `-ENOMEM` 立即停止；
+  4. **Pass B2 + 有界 2 MiB `Pass B3`（v1.3 新增）**：契合 GKI 6.6 真实 `pageblock_order = 9`（2 MiB）粒度，在 B2 后按「2M 空洞 → 4M 空洞两半 → 长段外缘 → 剩余槽」有界执行 `alloc_contig_range(..., 512)`（512 次上限、500 ms 软时间预算、8 KiB 位图防重扫、区间查重、遇 `-ENOMEM` 立即停止）；
+  5. **Pass C + Pass D**：合并保留最多 512 段后，在关中断前对**每一个保留页（含 4M/2M 全部 4 KiB 页）执行真实 EL1 硬件物理读取校验**（`proof=0x0`），并通过 `/dev/opd_kexec_i9` 只读 `.read` 接口将 `OPD-V13-K1` 同轮无损回读至 stdout；
+- **SPMI C1 三次有界校验加固**：对 `opd_write_and_verify_c1()` 实施最多 3 次有界校验（首次 6 字节回读不符先立即重读区分总线毛刺，持续不符仍安全中止），消除偶发单字节 SPMI 竞态；
 - **PSCI Bounce 补丁（`15-psci-low4g-bounce.patch`）**：保证热启动 SMP 拉起从核时，传递给 TrustZone/PSCI 的引导栈与参数始终位于低 4 GiB 物理安全区。
-- **实测结果**：单次热启动实测回收 **`9,932 MiB`**（`184 MiB` `< 4 GiB` + `9,748 MiB` `>= 4 GiB`），Ubuntu 可用物理内存从 v1.0 的 `6.65 GiB` 跃升至 **`9.40 GiB`（`MemTotal: 9,860,628 kB`）+ `4.70 GiB` zram（总有效内存约 `14.1 GiB`）**，实机运行 **0 次 Stage-2 异常 / 0 次 SError**。
+- **实测结果**：
+  - 常规重启态（202 段）：在 `MemAvailable = 10,723 MiB` 下实现 **100.0% 预算利用率（`10,080 / 10,080 MiB`、`0 MiB` 丢弃）**，`Pass B3` 耗时 `222.4 ms` 额外回收 `+188 MiB`（命中率 `26.8%`），Ubuntu 可用物理内存达 **`9.55 GiB`（`MemTotal: 10,013,924 kB` / `9.6Gi`）+ `4.80 GiB` zram（总有效内存 `14.4 GiB`）**；
+  - 碎片态日常脚本实测（353 段）：`9,636 MiB` 收割、**`0 MiB` 丢弃**，Ubuntu `MemTotal: 9,553,996 kB`（`9.11 GiB` + `4.6 GiB` zram），同时完整恢复 `32 MiB CMA`（`PSI = 0 µs`），全程 **0 次 Stage-2 异常 / 0 次 SError**。
 
 ---
 
